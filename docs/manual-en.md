@@ -1360,7 +1360,7 @@ FastRotationNull(event_frame, candidates, alpha_config, time_budget=None).run(pr
 RotationCalibrator(event_frame, candidates, alpha_config, time_budget=None).run(promoted, RotationConfig(...)) -> CalibrationReport
 ```
 
-Both are covered in depth in §14–15.
+Both are covered in depth in §14–15. Inside `forge()` the fast null is not run as a separate pass: since #300 its per-offset statistic is accumulated during Alpha Discovery from the rotation matrices M2 already computes, and two-pass composition reuses pass 1's target derivation for every unchanged event (identical results; `FastRotationNull` stays the standalone entry point on a finished run).
 
 ### `forgedge.playground` — analysis helpers over `ForgeResult`
 

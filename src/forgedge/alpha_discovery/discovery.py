@@ -62,6 +62,7 @@ from ..event_discovery.discovery import _infer_timestamp_unit
 from ..event_discovery.models import EventCandidate, build_feature_series
 from . import stats
 from .market_structure import analyse_market_structure
+from .rotation_cache import RotationNullCache, SearchNullAccumulator, search_score
 from .models import (
     AlphaConfig,
     AlphaContract,
@@ -132,6 +133,78 @@ def enriched_horizons(
     return all_h, extras
 
 
+def resolve_search_axis(
+    cands, cfg, n_bars: int, time_budget: Optional[TimeBudget] = None
+) -> Tuple[List[int], List[int], Dict[str, List[int]], TimeBudget]:
+    """The in-sample axis Alpha Discovery scans: horizons, enrichment, budget.
+
+    Returns ``(horizons, all_h, extras, budget)``:
+
+    * ``horizons`` — the base grid (``cfg.horizon_grid``, plus the fixed
+      target's horizon in fixed-target mode);
+    * ``all_h`` / ``extras`` — :func:`enriched_horizons` on that base;
+    * ``budget`` — the effective :class:`TimeBudget`: the session's (or one
+      built from the config), with the purge widened to ``max(all_h)`` when
+      the enrichment reaches past the horizon it was sized on (F6, #180).
+
+    Shared by :meth:`AlphaDiscovery.run` and
+    :class:`~forgedge.calibration.FastRotationNull` so the two always purge
+    the same rows (#300: the fast null used to keep the session's narrower
+    purge on enriched horizons).
+    """
+    horizons = list(cfg.horizon_grid)
+    if cfg.fixed_target is not None and cfg.fixed_target.horizon not in horizons:
+        horizons = sorted(set(horizons) | {cfg.fixed_target.horizon})
+    n = int(n_bars)
+    # The split does not depend on the horizon set (TimeBudget only uses
+    # horizons for the purge width), so it can seed the enrichment cap.
+    split_prov = (
+        time_budget.split
+        if time_budget is not None
+        else min(max(int(round(n * cfg.train_ratio)), 0), n)
+    )
+    all_h, extras = enriched_horizons(cands, cfg, split_prov, base=horizons)
+    budget = time_budget or TimeBudget.build(
+        n_bars=n,
+        train_ratio=cfg.train_ratio,
+        horizon_bars=max(all_h),
+        embargo_bars=cfg.embargo_bars,
+    )
+    # Per-event horizon enrichment can reach past the configured grid, and
+    # the purge exists to remove exactly the rows whose forward window
+    # crosses the split.  A budget handed down from the session is sized on
+    # the grid, so widen it here rather than purge less than the horizon
+    # actually scanned — narrowing is never the safe direction (F6, #180).
+    # The split is untouched: one axis, a purge that covers it.
+    if max(all_h) > budget.horizon_bars and budget.purge_bars > 0:
+        budget = replace(
+            budget,
+            horizon_bars=max(all_h),
+            purge_bars=max(budget.purge_bars, max(all_h)),
+        )
+    return horizons, all_h, extras, budget
+
+
+def purged_forward_returns(
+    close: pd.Series, all_h: List[int], budget: TimeBudget
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Simple and log forward returns over ``all_h``, purged at the split.
+
+    An IS bar whose ``h``-bar forward window crosses the split is scored on
+    OOS prices — a mechanical look-ahead.  Those rows are set to NaN per
+    horizon so every downstream measure excludes them; OOS rows (``≥ split``)
+    are untouched.
+    """
+    fwd = forward_returns(close, all_h)
+    logfwd = forward_log_returns(close, all_h)
+    for j, h in enumerate(all_h):
+        lo, hi = budget.purge_slice(h)
+        if hi > lo:
+            fwd.iloc[lo:hi, j] = np.nan
+            logfwd.iloc[lo:hi, j] = np.nan
+    return fwd, logfwd
+
+
 class AlphaDiscovery:
     """FORGE Alpha Discovery module (Modulo 2).
 
@@ -162,6 +235,21 @@ class AlphaDiscovery:
         ``max(horizon_grid)`` (the rows whose forward window crosses the
         split), embargo = ``config.embargo_bars``.  Pass
         ``TimeBudget.build(..., purge_bars=0)`` to disable purging.
+    rotation_cache : RotationNullCache, optional
+        Session cache of derived targets (issue #300).  A candidate whose
+        in-sample activation mask, horizon set, purge and derivation
+        parameters match an entry is served from it instead of re-running the
+        rotation-null FFT — results are identical.  ``forge()`` shares one
+        between the two composition passes.  ``None`` (default): no reuse.
+    search_null : SearchNullAccumulator, optional
+        When given, the per-shift search statistic of every candidate
+        (``max_h |z[k, h]|``, the quantity
+        :class:`~forgedge.calibration.FastRotationNull` maximises) is folded
+        into it during the run, from the matrix the rotation null already
+        computes — so the fast search-level null needs no separate FFT pass.
+        A seeded accumulator (``SearchNullAccumulator.seeded()``) must cover
+        only candidates this run also evaluates; otherwise it is marked
+        ``valid=False``.
     """
 
     def __init__(
@@ -170,10 +258,14 @@ class AlphaDiscovery:
         event_candidates: List[EventCandidate],
         config: Optional[AlphaConfig] = None,
         time_budget: Optional["TimeBudget"] = None,
+        rotation_cache: Optional[RotationNullCache] = None,
+        search_null: Optional[SearchNullAccumulator] = None,
     ):
         self.config = resolve_config(config or AlphaConfig(), "alpha")
         self.event_candidates = list(event_candidates)
         self.time_budget = time_budget
+        self.rotation_cache = rotation_cache
+        self.search_null = search_null
 
         self._frame = self._prepare_frame(kpi_table)
         self._contracts: Optional[List[AlphaContract]] = None
@@ -199,67 +291,28 @@ class AlphaDiscovery:
         for the A–D grade.
         """
         cfg = self.config
-        horizons = list(cfg.horizon_grid)
-        # Fixed-target mode: make sure the user's horizon is in the forward-return
-        # grid so every downstream measure can be read at it.
-        if cfg.fixed_target is not None and cfg.fixed_target.horizon not in horizons:
-            horizons = sorted(set(horizons) | {cfg.fixed_target.horizon})
-
         close = self._frame[cfg.close_col].astype(float)
         n = len(close)
-        # The split does not depend on the horizon set (TimeBudget only uses
-        # horizons for the purge width), so it can seed the enrichment cap.
-        split_prov = (
-            self.time_budget.split
-            if self.time_budget is not None
-            else min(max(int(round(n * cfg.train_ratio)), 0), n)
-        )
 
-        # ── Per-event horizon enrichment (structural prior, union only) ───
-        all_h, extras = enriched_horizons(
-            self.event_candidates, cfg, split_prov, base=horizons
+        # ── Horizon grid, per-event enrichment, effective budget ─────────
+        # (fixed-target mode adds the user's horizon to the base grid so every
+        # downstream measure can be read at it).
+        horizons, all_h, extras, budget = resolve_search_axis(
+            self.event_candidates, cfg, n, self.time_budget
         )
         self.n_return_tests = len(self.event_candidates) * len(horizons) + sum(
             len(v) for v in extras.values()
         )
-
-        budget = self.time_budget or TimeBudget.build(
-            n_bars=n,
-            train_ratio=cfg.train_ratio,
-            horizon_bars=max(all_h),
-            embargo_bars=cfg.embargo_bars,
-        )
-        # Per-event horizon enrichment can reach past the configured grid, and
-        # the purge exists to remove exactly the rows whose forward window
-        # crosses the split.  A budget handed down from the session is sized on
-        # the grid, so widen it here rather than purge less than the horizon
-        # actually scanned — narrowing is never the safe direction (F6, #180).
-        # The split is untouched: one axis, a purge that covers it.
-        if max(all_h) > budget.horizon_bars and budget.purge_bars > 0:
-            budget = replace(
-                budget,
-                horizon_bars=max(all_h),
-                purge_bars=max(budget.purge_bars, max(all_h)),
-            )
         self._budget = budget
         split = budget.split
         self.split_idx = split
 
-        fwd = forward_returns(close, all_h)
         # Direction/horizon derivation runs in log-space: the excess log-return
         # Δ_h = μ_cond_h − μ_base_h is what carries the signal, robust to the
-        # extreme outliers of crypto forward returns.
-        logfwd = forward_log_returns(close, all_h)
-
-        # ── Purge: an IS bar whose h-bar forward window crosses the split is
-        # scored on OOS prices — a mechanical look-ahead.  NaN those rows per
-        # horizon so every downstream measure (Δ/z, IC, event stats, market
-        # structure) excludes them; OOS reads rows ≥ split and is untouched.
-        for j, h in enumerate(all_h):
-            lo, hi = budget.purge_slice(h)
-            if hi > lo:
-                fwd.iloc[lo:hi, j] = np.nan
-                logfwd.iloc[lo:hi, j] = np.nan
+        # extreme outliers of crypto forward returns.  Purged at the split, so
+        # every downstream measure (Δ/z, IC, event stats, market structure)
+        # excludes the boundary-crossing IS rows.
+        fwd, logfwd = purged_forward_returns(close, all_h, budget)
 
         F = fwd.to_numpy()  # n × k, simple, long convention (IC, MFE, binary)
         L = logfwd.to_numpy()  # n × k, log, long convention
@@ -291,6 +344,32 @@ class AlphaDiscovery:
         regime_ic_cache: Dict[Tuple[str, int, str], Tuple[float, float, int]] = {}
         fwd_ext_cache: Dict[Tuple[int, str], pd.Series] = {}
 
+        # ── Rotation-null reuse (issue #300) ─────────────────────────────
+        cache = self.rotation_cache
+        acc = self.search_null
+        close_is_arr = close.iloc[:split].to_numpy()
+        axis = (int(n), int(split), int(budget.purge_bars))
+        if cache is not None:
+            cache.bind(RotationNullCache.context_of(close_is_arr, n, split))
+        if acc is not None:
+            if acc.axis is not None and acc.axis != axis:
+                # A seed computed on another axis (e.g. a wider purge in this
+                # pass) is not this pass's statistic: drop it, and recompute
+                # every candidate's contribution below.
+                acc.reset()
+            acc.axis = axis
+        derive_params = (
+            repr(cfg.fixed_target),
+            bool(cfg.fixed_target_diagnostic) if cfg.fixed_target is not None else None,
+            cfg.mfe_quantile, cfg.mfe_floor, cfg.thresholds.fdr_q,
+            cfg.thresholds.min_direction_t,
+            cfg.thresholds.require_significant_direction, cfg.target_mode,
+            cfg.trend_sma_mult, cfg.thresholds.auc_max_p,
+            cfg.thresholds.rho_momentum_threshold,
+        )
+        purge_by_h = {h: budget.purge_slice(h) for h in all_h}
+        seen_keys = set()
+
         # ── Per-candidate derivation + measurement ───────────────────────
         base_idx = [all_h.index(h) for h in horizons]
         measured = []
@@ -314,23 +393,58 @@ class AlphaDiscovery:
                 v_c, l_c = valid_is[:, idx], L0[:, idx]
                 cnt_c, sum_c = cnt_t[idx], sum_t[idx]
 
-            if cfg.fixed_target is not None:
-                derived = self._fixed_target(
-                    cfg.fixed_target, active[:split], v_c, l_c, cnt_c, sum_c,
-                    cand_hs, close.iloc[:split].to_numpy(), cfg,
+            active_is = active[:split]
+            key = None
+            if cache is not None or acc is not None:
+                key = RotationNullCache.key(
+                    active_is, cand_hs, tuple(purge_by_h[h] for h in cand_hs),
+                    derive_params,
                 )
-            else:
-                derived = self._derive_target(
-                    active[:split], v_c, l_c, cnt_c, sum_c, cand_hs,
-                    close.iloc[:split].to_numpy(), cfg.mfe_quantile, cfg.mfe_floor,
-                    fdr_q=cfg.thresholds.fdr_q,
-                    min_direction_t=cfg.thresholds.min_direction_t,
-                    require_significant=cfg.thresholds.require_significant_direction,
-                    target_mode=cfg.target_mode,
-                    trend_sma_mult=cfg.trend_sma_mult,
-                    auc_max_p=cfg.thresholds.auc_max_p,
-                    rho_momentum_threshold=cfg.thresholds.rho_momentum_threshold,
-                )
+                seen_keys.add(key)
+
+            # Served from the cache only when this pass's search statistic
+            # already holds the candidate's (identical) contribution.
+            derived = None
+            if cache is not None and (acc is None or key in acc.covered):
+                derived = cache.get(key)
+
+            if derived is None:
+                scores: List[np.ndarray] = []
+                sink = scores.append if acc is not None else None
+                if cfg.fixed_target is not None:
+                    derived = self._fixed_target(
+                        cfg.fixed_target, active_is, v_c, l_c, cnt_c, sum_c,
+                        cand_hs, close_is_arr, cfg, search_sink=sink,
+                    )
+                else:
+                    derived = self._derive_target(
+                        active_is, v_c, l_c, cnt_c, sum_c, cand_hs,
+                        close_is_arr, cfg.mfe_quantile, cfg.mfe_floor,
+                        fdr_q=cfg.thresholds.fdr_q,
+                        min_direction_t=cfg.thresholds.min_direction_t,
+                        require_significant=cfg.thresholds.require_significant_direction,
+                        target_mode=cfg.target_mode,
+                        trend_sma_mult=cfg.trend_sma_mult,
+                        auc_max_p=cfg.thresholds.auc_max_p,
+                        rho_momentum_threshold=cfg.thresholds.rho_momentum_threshold,
+                        search_sink=sink,
+                    )
+                if cache is not None:
+                    cache.put(key, derived)
+                if acc is not None:
+                    if not scores and split >= 4:
+                        # Fixed target without the diagnostic derivation: no
+                        # rotation null ran, but the search null still needs
+                        # this candidate's per-shift statistic.
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            mu_base_c = np.where(
+                                cnt_c > 0, sum_c / np.maximum(cnt_c, 1), np.nan
+                            )
+                        scores.append(self._rotation_search_score(
+                            active_is, v_c, l_c, mu_base_c,
+                        ))
+                    if scores:
+                        acc.add(key, scores[0], bool(active_is.any()))
             h_star = derived.holding_period_h
             j_star = all_h.index(h_star)
 
@@ -359,6 +473,16 @@ class AlphaDiscovery:
                 active, L[:, j_star], target_binary, derived, budget.oos_start, n
             )
             measured.append((cand, derived, ic_res, ev_stats, regime_res, oos_res))
+
+        if acc is not None and not acc.seed_keys <= seen_keys:
+            # The seed counts candidates this pass never evaluated: its max is
+            # not this pool's statistic.
+            logger.warning(
+                "AlphaDiscovery: search-null seed covers %d candidate(s) "
+                "absent from this pool; marking it invalid",
+                len(acc.seed_keys - seen_keys),
+            )
+            acc.valid = False
 
         # ── Multiple-testing control across all candidates (Section 13) ──
         p_values = [m[3].p_value for m in measured]
@@ -449,6 +573,7 @@ class AlphaDiscovery:
         trend_sma_mult: float = 2.0,
         auc_max_p: float = 0.10,
         rho_momentum_threshold: float = 0.5,
+        search_sink=None,
     ) -> DerivedTarget:
         """Scan the horizon grid and derive ``(h*, sell_pct*, direction*)``.
 
@@ -507,6 +632,9 @@ class AlphaDiscovery:
         ``"undetermined"`` when no horizon yields a finite ``Δ_h``, when
         ``|z_h*| < min_direction_t``, or when neither promotion route clears
         its significance test.
+
+        ``search_sink`` (optional callable) receives the candidate's per-shift
+        search statistic — see :meth:`_rotation_null`.
         """
         m_f = active_is.astype(float)
         cnt_a = m_f @ valid_is                 # active bars valid at each horizon
@@ -519,7 +647,7 @@ class AlphaDiscovery:
 
         # Circular-rotation null: z_h = Δ_h / σ_null,h and the two-sided p-value.
         z, p_rot, null = AlphaDiscovery._rotation_null(
-            active_is, valid_is, L0, mu_base, delta,
+            active_is, valid_is, L0, mu_base, delta, search_sink=search_sink,
         )
         usable = (cnt_a >= 2) & np.isfinite(delta) & np.isfinite(z)
         z = np.where(usable, z, np.nan)
@@ -688,6 +816,7 @@ class AlphaDiscovery:
         horizons: List[int],
         close_is: np.ndarray,
         cfg: AlphaConfig,
+        search_sink=None,
     ) -> DerivedTarget:
         """Build a ``DerivedTarget`` from a **user-specified** target, skipping
         the per-event derivation (issue #99).
@@ -720,6 +849,7 @@ class AlphaDiscovery:
             trend_sma_mult=cfg.trend_sma_mult,
             auc_max_p=cfg.thresholds.auc_max_p,
             rho_momentum_threshold=cfg.thresholds.rho_momentum_threshold,
+            search_sink=search_sink,
         )
         return replace(
             diag,
@@ -736,6 +866,7 @@ class AlphaDiscovery:
         L0: np.ndarray,
         mu_base: np.ndarray,
         delta: np.ndarray,
+        search_sink=None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Circular-rotation null for the excess log-return, per horizon.
 
@@ -762,6 +893,12 @@ class AlphaDiscovery:
         test (docs/analysis/ranged_tpm_and_market_alignment_proposal.md §3.3)
         integrates it over the grid instead of reducing it to ``(z, p)`` first,
         so it is returned rather than discarded.
+
+        ``search_sink`` (optional callable, issue #300): when given, it is
+        called once with the length-``n`` per-shift search statistic
+        ``max_h |z[k, h]|`` (:func:`~forgedge.alpha_discovery.rotation_cache.search_score`)
+        read off this same matrix — the per-candidate input of the fast
+        search-level rotation null, at no extra FFT.
         """
         n, k = L0.shape
         z = np.full(k, np.nan)
@@ -771,16 +908,9 @@ class AlphaDiscovery:
         if n < 4:
             return z, p, null
 
-        af = active_is.astype(float)
-        vf = valid_is.astype(float)
-        # All circular shifts via FFT: corr[k, j] = Σ_u af[u] · X[(u+k) mod n, j].
-        fa_conj = np.conj(np.fft.rfft(af))
-        num = np.fft.irfft(fa_conj[:, None] * np.fft.rfft(L0, axis=0), n=n, axis=0)
-        den = np.fft.irfft(fa_conj[:, None] * np.fft.rfft(vf, axis=0), n=n, axis=0)
-
-        with np.errstate(divide="ignore", invalid="ignore"):
-            mu_shift = np.where(den > 0.5, num / np.maximum(den, 1e-9), np.nan)
-        boot_delta = mu_shift - mu_base[None, :]      # (n, k); row 0 = observed
+        boot_delta, den = AlphaDiscovery._rotation_shifts(
+            active_is, valid_is, L0, mu_base,
+        )
         null = boot_delta[1:]                          # drop the identity shift
 
         n_valid = np.sum(np.isfinite(null), axis=0).astype(float)
@@ -792,7 +922,53 @@ class AlphaDiscovery:
             z = np.where((sd > 0) & np.isfinite(delta), delta / sd, np.nan)
             ge = np.nansum(np.abs(null) >= np.abs(delta)[None, :], axis=0)
             p = np.where(n_valid > 0, (1.0 + ge) / (1.0 + n_valid), np.nan)
+        if search_sink is not None:
+            search_sink(search_score(boot_delta, den, sd))
         return z, p, null
+
+    @staticmethod
+    def _rotation_shifts(
+        active_is: np.ndarray,
+        valid_is: np.ndarray,
+        L0: np.ndarray,
+        mu_base: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Excess log-return under every circular shift of the event mask.
+
+        Returns ``(boot_delta, den)``, both ``(n, k)``: ``boot_delta[s, j]``
+        is the mean of ``L0[:, j]`` over the active∩valid bars of the mask
+        shifted by ``s`` minus ``mu_base[j]`` (row 0 = the observed data) and
+        ``den[s, j]`` the count of those bars.  One FFT cross-correlation per
+        column: ``corr[s, j] = Σ_u af[u] · X[(u+s) mod n, j]``.
+        """
+        n = L0.shape[0]
+        af = active_is.astype(float)
+        vf = valid_is.astype(float)
+        fa_conj = np.conj(np.fft.rfft(af))
+        num = np.fft.irfft(fa_conj[:, None] * np.fft.rfft(L0, axis=0), n=n, axis=0)
+        den = np.fft.irfft(fa_conj[:, None] * np.fft.rfft(vf, axis=0), n=n, axis=0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            mu_shift = np.where(den > 0.5, num / np.maximum(den, 1e-9), np.nan)
+        return mu_shift - mu_base[None, :], den
+
+    @staticmethod
+    def _rotation_search_score(
+        active_is: np.ndarray,
+        valid_is: np.ndarray,
+        L0: np.ndarray,
+        mu_base: np.ndarray,
+    ) -> np.ndarray:
+        """Per-shift search statistic only (no target derivation).
+
+        Used for candidates whose target is not derived (fixed-target mode
+        without the diagnostic) but whose contribution the search-level null
+        still needs.  Same computation as inside :meth:`_rotation_null`.
+        """
+        boot, den = AlphaDiscovery._rotation_shifts(active_is, valid_is, L0, mu_base)
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            sd = np.nanstd(boot[1:], axis=0)
+        return search_score(boot, den, sd)
 
     @staticmethod
     def _trapz_weights(h: np.ndarray) -> np.ndarray:

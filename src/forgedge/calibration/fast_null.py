@@ -40,6 +40,17 @@ Discovery's ``t_stat_by_h`` exactly (same FFT, same masking, same
 the whole grid rather than the BH-restricted ``h*`` of the real pipeline —
 the search-level statistic prices the *whole* grid the search looked at.
 
+Fused path (issue #300)
+-----------------------
+Alpha Discovery already holds this matrix for every candidate while it
+derives the target.  ``forge()`` therefore does not run this class: it hands
+Alpha Discovery a :class:`~forgedge.alpha_discovery.rotation_cache.SearchNullAccumulator`
+that folds each candidate's ``max_h |z[k, h]|`` into ``S(k)`` on the fly
+(one vector of length ``split``), and builds the report with
+:func:`search_null_report` — same candidate set, same statistic, no third
+FFT pass.  This class remains the standalone entry point on a finished run
+and the reference the fused path is tested against.
+
 Yardstick scope
 ---------------
 Only ``abs_z`` is computed: it is the pipeline's own selection statistic
@@ -53,13 +64,18 @@ pay).
 from __future__ import annotations
 
 import logging
+import warnings
 from typing import Dict, List, Optional
 
 import numpy as np
 
-from ..alpha_discovery.discovery import AlphaDiscovery, enriched_horizons
+from ..alpha_discovery.discovery import (
+    AlphaDiscovery,
+    purged_forward_returns,
+    resolve_search_axis,
+)
 from ..alpha_discovery.models import AlphaConfig, AlphaContract
-from ..alpha_discovery.target import forward_log_returns, forward_returns
+from ..alpha_discovery.rotation_cache import search_score
 from ..event_discovery.models import EventCandidate
 from ..timebudget import TimeBudget
 from .models import CalibrationReport
@@ -136,46 +152,23 @@ class FastRotationNull:
             minus offsets with no usable statistic).
         """
         cfg = self._ad.config
-        base = [int(h) for h in cfg.horizon_grid]
         close = self._ad._frame[cfg.close_col].astype(float)
         n = len(close)
-        # Mirror AlphaDiscovery.run exactly: split first (it does not depend
-        # on the horizon set), then the per-event enrichment, then the budget
-        # with the enriched maximum as the purge width.
-        split_prov = (
-            self._time_budget.split
-            if self._time_budget is not None
-            else min(max(int(round(n * cfg.train_ratio)), 0), n)
-        )
-        horizons, extras = enriched_horizons(self._cands, cfg, split_prov, base=base)
-        budget = self._time_budget or TimeBudget.build(
-            n_bars=n,
-            train_ratio=cfg.train_ratio,
-            horizon_bars=max(horizons),
-            embargo_bars=cfg.embargo_bars,
+        # Mirror AlphaDiscovery.run exactly — same base grid (fixed-target
+        # horizon included), same per-event enrichment, same budget with the
+        # purge widened to the enriched maximum (#300: this used to keep the
+        # session's narrower purge, so row 0 drifted from the contracts'
+        # t_stat_by_h on enriched horizons).
+        base, horizons, extras, budget = resolve_search_axis(
+            self._cands, cfg, n, self._time_budget
         )
         split = budget.split
 
-        report_nan = CalibrationReport(
-            k=0, alpha=alpha, real_stats={"abs_z": float("nan")},
-            null_arrays={"abs_z": []}, per_stat_p={"abs_z": float("nan")},
-            null_q={"abs_z": float("nan")}, tippett_p=float("nan"),
-            tippett_min_p_real=float("nan"), tippett_best_stat="abs_z",
-            survivors=[],
-        )
         if split < 4:
-            return report_nan
+            return search_null_report(None, 0, promoted, alpha)
 
         # ── In-sample forward log-returns, exactly as AlphaDiscovery.run ──
-        # (including the time budget's boundary purge, so row 0 keeps
-        # reproducing the contracts' t_stat_by_h bit-for-bit).
-        fwd = forward_returns(close, horizons)
-        logfwd = forward_log_returns(close, horizons)
-        for j, h in enumerate(horizons):
-            lo, hi = budget.purge_slice(h)
-            if hi > lo:
-                fwd.iloc[lo:hi, j] = np.nan
-                logfwd.iloc[lo:hi, j] = np.nan
+        fwd, logfwd = purged_forward_returns(close, horizons, budget)
         F_is = fwd.to_numpy()[:split]
         L_is = logfwd.to_numpy()[:split]
         valid_is = np.isfinite(F_is) & np.isfinite(L_is)
@@ -206,69 +199,87 @@ class FastRotationNull:
             else:
                 cols = base_idx
             fa_conj = np.conj(np.fft.rfft(active.astype(float)))
-            num = np.fft.irfft(fa_conj[:, None] * FL, n=split, axis=0)
-            den = np.fft.irfft(fa_conj[:, None] * FV, n=split, axis=0)
+            num = np.fft.irfft(fa_conj[:, None] * FL[:, cols], n=split, axis=0)
+            den = np.fft.irfft(fa_conj[:, None] * FV[:, cols], n=split, axis=0)
 
             with np.errstate(divide="ignore", invalid="ignore"):
                 mu_shift = np.where(den > 0.5, num / np.maximum(den, 1e-9), np.nan)
-            boot = mu_shift - mu_base[None, :]          # (split, H); row 0 real
-            null_rows = boot[1:]
-            n_valid = np.isfinite(null_rows).sum(axis=0)
-            with np.errstate(invalid="ignore"):
-                sd = np.where(n_valid > 1, np.nanstd(null_rows, axis=0), np.nan)
-                z = np.where(sd > 0, boot / sd, np.nan)
-            # Mirror _derive_target's usable gate: ≥ 2 active∩valid bars.
-            z = np.where(den >= 1.5, z, np.nan)
-            z_cand = z[:, cols]
-            with np.errstate(invalid="ignore"):
-                score = np.nanmax(
-                    np.where(np.isfinite(z_cand), np.abs(z_cand), -np.inf), axis=1
-                )
-            best = np.fmax(best, score)
+            boot = mu_shift - mu_base[cols][None, :]    # (split, H); row 0 real
+            with np.errstate(invalid="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                sd = np.nanstd(boot[1:], axis=0)
+            np.fmax(best, search_score(boot, den, sd), out=best)
             n_used += 1
 
-        if n_used == 0 or not np.isfinite(best[0]):
-            return report_nan
+        return search_null_report(best, n_used, promoted, alpha)
 
-        real = float(best[0])
-        null = best[1:]
-        null = null[np.isfinite(null)]
-        if null.size == 0:
-            return report_nan
 
-        p_search = (1.0 + float(np.sum(null >= real))) / (1.0 + null.size)
-        bar = float(np.quantile(null, 1.0 - alpha))
+def search_null_report(
+    best: Optional[np.ndarray],
+    n_used: int,
+    promoted: List[AlphaContract],
+    alpha: float = 0.05,
+) -> CalibrationReport:
+    """Build the search-level report from the per-offset statistic ``S(k)``.
 
-        # ── Per-contract annotation against the null of the search max ────
-        survivors: List[AlphaContract] = []
-        for c in promoted:
-            val = contract_abs_z(c)
-            if np.isfinite(val):
-                c_p = (1.0 + float(np.sum(null >= val))) / (1.0 + null.size)
-            else:
-                c_p = float("nan")
-            if hasattr(c, "rotation_p"):
-                c.rotation_p = c_p
-            if hasattr(c, "rotation_threshold"):
-                c.rotation_threshold = bar
-            if np.isfinite(val) and val > bar:
-                survivors.append(c)
+    ``best[0]`` is the real search's best standardised excess and
+    ``best[1:]`` its exact null over every non-trivial rotation.  Each
+    promoted contract is annotated in place with ``rotation_p`` /
+    ``rotation_threshold``.  Shared by :meth:`FastRotationNull.run` and the
+    fused path of ``forge()`` (where ``S(k)`` is accumulated during Alpha
+    Discovery by a :class:`~forgedge.alpha_discovery.rotation_cache.SearchNullAccumulator`).
+    """
+    report_nan = CalibrationReport(
+        k=0, alpha=alpha, real_stats={"abs_z": float("nan")},
+        null_arrays={"abs_z": []}, per_stat_p={"abs_z": float("nan")},
+        null_q={"abs_z": float("nan")}, tippett_p=float("nan"),
+        tippett_min_p_real=float("nan"), tippett_best_stat="abs_z",
+        survivors=[],
+    )
+    if best is None:
+        return report_nan
+    if n_used == 0 or not np.isfinite(best[0]):
+        return report_nan
 
-        logger.info(
-            "FastRotationNull: %d candidates, %d offsets — real max|z|=%.3f, "
-            "null q%d=%.3f, p=%.4f, %d/%d survivors",
-            n_used, null.size, real, round((1 - alpha) * 100), bar, p_search,
-            len(survivors), len(promoted),
-        )
-        return CalibrationReport(
-            k=int(null.size),
-            alpha=alpha,
-            real_stats={"abs_z": real},
-            null_arrays={"abs_z": null.tolist()},
-            per_stat_p={"abs_z": p_search},
-            null_q={"abs_z": bar},
-            tippett_p=p_search,
-            tippett_min_p_real=p_search,
-            tippett_best_stat="abs_z",
-            survivors=survivors,
-        )
+    real = float(best[0])
+    null = best[1:]
+    null = null[np.isfinite(null)]
+    if null.size == 0:
+        return report_nan
+
+    p_search = (1.0 + float(np.sum(null >= real))) / (1.0 + null.size)
+    bar = float(np.quantile(null, 1.0 - alpha))
+
+    # ── Per-contract annotation against the null of the search max ────
+    survivors: List[AlphaContract] = []
+    for c in promoted:
+        val = contract_abs_z(c)
+        if np.isfinite(val):
+            c_p = (1.0 + float(np.sum(null >= val))) / (1.0 + null.size)
+        else:
+            c_p = float("nan")
+        if hasattr(c, "rotation_p"):
+            c.rotation_p = c_p
+        if hasattr(c, "rotation_threshold"):
+            c.rotation_threshold = bar
+        if np.isfinite(val) and val > bar:
+            survivors.append(c)
+
+    logger.info(
+        "FastRotationNull: %d candidates, %d offsets — real max|z|=%.3f, "
+        "null q%d=%.3f, p=%.4f, %d/%d survivors",
+        n_used, null.size, real, round((1 - alpha) * 100), bar, p_search,
+        len(survivors), len(promoted),
+    )
+    return CalibrationReport(
+        k=int(null.size),
+        alpha=alpha,
+        real_stats={"abs_z": real},
+        null_arrays={"abs_z": null.tolist()},
+        per_stat_p={"abs_z": p_search},
+        null_q={"abs_z": bar},
+        tippett_p=p_search,
+        tippett_min_p_real=p_search,
+        tippett_best_stat="abs_z",
+        survivors=survivors,
+    )
