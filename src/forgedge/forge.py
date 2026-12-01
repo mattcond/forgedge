@@ -64,7 +64,8 @@ import pandas as pd
 
 from .alpha_discovery.discovery import AlphaDiscovery
 from .alpha_discovery.models import AlphaConfig, AlphaContract
-from .calibration import FastRotationNull, RotationCalibrator
+from .alpha_discovery.rotation_cache import RotationNullCache, SearchNullAccumulator
+from .calibration import FastRotationNull, RotationCalibrator, search_null_report
 from .calibration.models import CalibrationReport, RotationConfig
 from .composition import GradePairingConfig, grade_guided_compose
 from .ledger import HypothesisLedger
@@ -88,6 +89,15 @@ from .rule_registry.registry import RuleRegistry
 from .timebudget import TimeBudget
 
 logger = logging.getLogger(__name__)
+
+# Internal switches for the M2 FFT reuse of issue #300 — results are identical
+# with either setting (the regression tests flip them to compare the paths).
+# ``_M2_ROTATION_CACHE``: pass 2 reuses pass 1's target derivation for an
+# identical event (mask, horizons, purge, parameters).
+# ``_FUSE_FAST_NULL``: the search-level rotation null is accumulated during M2
+# instead of re-running every candidate's FFT in a separate FastRotationNull.
+_M2_ROTATION_CACHE: bool = True
+_FUSE_FAST_NULL: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -582,7 +592,10 @@ def forge(
         (rules that only won the multiple-testing lottery are capped at
         ``PARTIAL-EDGE``).  Set ``False`` to skip (pre-#116 behaviour);
         ignored when ``rotation_calibration`` is passed (the full calibrator
-        supersedes it).
+        supersedes it).  Since #300 the null is accumulated *during* Alpha
+        Discovery from the rotation matrices it already computes (no separate
+        FFT pass), and in two-pass mode pass 2 reuses pass 1's target
+        derivation for every unchanged event — identical results, less time.
     time_budget : TimeBudget, optional
         A single temporal axis for the whole session (see
         :mod:`forgedge.timebudget`): its ``split`` becomes the IS boundary of
@@ -846,9 +859,20 @@ def forge(
     grading_candidates: Optional[List[EventCandidate]] = None
     grading_contracts: Optional[List[AlphaContract]] = None
     composition_timing: Optional[Dict[str, float]] = None
+    # Fused search-level null (#300): only when the fast null is what runs —
+    # an explicit RotationCalibrator supersedes it.
+    fuse_null = _FUSE_FAST_NULL and fast_null and rotation_calibration is None
+    search_acc: Optional[SearchNullAccumulator] = None
     if not two_pass_composition:
         report.stage(f"M2 Alpha Discovery — evaluating {len(alpha_candidates)} candidate(s)…")
-        ad = AlphaDiscovery(alpha_frame, alpha_candidates, cfg, time_budget=time_budget)
+        search_acc = SearchNullAccumulator() if fuse_null else None
+        # Events with an identical in-sample mask (common in M1's output)
+        # share one target derivation.
+        ad = AlphaDiscovery(
+            alpha_frame, alpha_candidates, cfg, time_budget=time_budget,
+            rotation_cache=RotationNullCache() if _M2_ROTATION_CACHE else None,
+            search_null=search_acc,
+        )
         contracts = ad.run()
         promoted = ad.promoted_contracts()
         report.stage(f"M2 Alpha Discovery — {len(promoted)}/{len(contracts)} promoted")
@@ -865,14 +889,26 @@ def forge(
             f"M2 pass 1 — grading {len(alpha_candidates)} candidate(s) for "
             f"grade-guided composition…"
         )
-        ad_pass1 = AlphaDiscovery(alpha_frame, alpha_candidates, cfg, time_budget=time_budget)
+        effective_gpc = grade_pairing_config or GradePairingConfig()
+        # Pass 2 re-evaluates the singles (include_singles_in_pass2): share
+        # one cache of derived targets across the passes, and let pass 1
+        # start the search-null max over the singles so pass 2 only adds the
+        # composed candidates (#300).
+        rot_cache = RotationNullCache() if _M2_ROTATION_CACHE else None
+        acc_pass1 = (
+            SearchNullAccumulator()
+            if fuse_null and effective_gpc.include_singles_in_pass2 else None
+        )
+        ad_pass1 = AlphaDiscovery(
+            alpha_frame, alpha_candidates, cfg, time_budget=time_budget,
+            rotation_cache=rot_cache, search_null=acc_pass1,
+        )
         contracts_pass1 = ad_pass1.run()
         grading_candidates = alpha_candidates
         grading_contracts = contracts_pass1
         report.stage(f"M2 pass 1 — {len(contracts_pass1)} candidate(s) graded")
         _t_pass1_end = time.perf_counter()
 
-        effective_gpc = grade_pairing_config or GradePairingConfig()
         gate_for_composition = ConsistencyGate(
             event_discovery_config.gate_params
             if event_discovery_config is not None else GateParams()
@@ -888,10 +924,23 @@ def forge(
             alpha_candidates + composed if effective_gpc.include_singles_in_pass2 else composed
         )
         report.stage(f"M2 pass 2 — evaluating {len(pass2_candidates)} candidate(s)…")
-        ad = AlphaDiscovery(alpha_frame, pass2_candidates, cfg, time_budget=time_budget)
+        if fuse_null:
+            search_acc = (
+                acc_pass1.seeded() if acc_pass1 is not None
+                else SearchNullAccumulator()
+            )
+        hits_before = rot_cache.hits if rot_cache is not None else 0
+        ad = AlphaDiscovery(
+            alpha_frame, pass2_candidates, cfg, time_budget=time_budget,
+            rotation_cache=rot_cache, search_null=search_acc,
+        )
         contracts = ad.run()
         promoted = ad.promoted_contracts()
-        report.stage(f"M2 pass 2 — {len(promoted)}/{len(contracts)} promoted")
+        reused = (rot_cache.hits - hits_before) if rot_cache is not None else 0
+        report.stage(
+            f"M2 pass 2 — {len(promoted)}/{len(contracts)} promoted"
+            + (f" ({reused} target derivation(s) reused from pass 1)" if reused else "")
+        )
         _t_pass2_end = time.perf_counter()
 
         composition_timing = {
@@ -947,10 +996,18 @@ def forge(
             f"{len(cal_report.survivors)}/{len(promoted)} above null bar"
         )
     elif fast_null and promoted:
-        report.stage("Fast rotation null — exact search-level null (all offsets)…")
-        cal_report = FastRotationNull(
-            alpha_frame, alpha_candidates, cfg, time_budget=time_budget
-        ).run(promoted, alpha=context.alpha)
+        if search_acc is not None and search_acc.valid:
+            # Accumulated during M2 from the matrices it already computed:
+            # same candidate set and statistic as FastRotationNull, no FFT.
+            report.stage("Fast rotation null — exact search-level null (fused in M2)…")
+            cal_report = search_null_report(
+                search_acc.best, search_acc.n_used, promoted, alpha=context.alpha
+            )
+        else:
+            report.stage("Fast rotation null — exact search-level null (all offsets)…")
+            cal_report = FastRotationNull(
+                alpha_frame, alpha_candidates, cfg, time_budget=time_budget
+            ).run(promoted, alpha=context.alpha)
         report.stage(
             f"Fast rotation null — search p={cal_report.tippett_p:.4f}, "
             f"{len(cal_report.survivors)}/{len(promoted)} above null bar"
