@@ -622,6 +622,30 @@ class AlphaConfig:
         per-horizon diagnostics and the ``data_derived_*`` convergence fields on
         the contract (the user's target is still what's measured).  ``False``
         skips it for a pure, slightly faster bypass (diagnostics left empty).
+    prescreen_min_t : float or None
+        **Experimental, exploratory use only — off by default** (``None``;
+        issue #312).  Before the rotation-null FFT, a candidate is discarded
+        when an inexpensive analytic statistic is below this threshold on
+        *both* routes Alpha Discovery can promote through:
+
+        * ``max_h |T_h|`` with ``T_h = Δ_h / (σ_cond,h / √n_h)`` — the naive
+          t of the excess log-return over the active bars (overlapping
+          windows *typically* make it larger than the rotation-null
+          ``|z_h|`` — median ratio ≈ 1.1 on the reference data — but not
+          always: down to ≈ 0.5× on some events, so it is a heuristic);
+        * ``|T_int|`` — the same for the integrated per-bar rate
+          ``Σ_h (w_h / h) Δ_h`` the AUC route tests.
+
+        A discarded candidate gets a lightweight ``REJECTED`` contract
+        (``prescreened=True``, no grade — so it is not composed — and
+        ``p = 1`` in the cross-candidate BH).  **The search-level rotation
+        null loses formal validity**: the selection is not replicated on each
+        rotation, so a null computed on the survivors is optimistic.  With the
+        screen on, ``forge()`` marks the fast null invalid and Rule Discovery
+        caps every verdict at ``PARTIAL-EDGE``; a real hold-out is the final
+        arbiter.  ``0`` discards only events whose statistics are exactly
+        zero or unusable (which M2 would leave undetermined anyway).
+        Incompatible with ``fixed_target`` (no derivation to save).
     target_mode : {"abs", "proj"}
         Binary-target definition used for win rate / lift / base rate (see
         :func:`binary_target`).  ``"proj"`` (default) measures the forward return
@@ -662,6 +686,7 @@ class AlphaConfig:
     discovery_date: Optional[str] = None
     fixed_target: Optional[TargetConfig] = None
     fixed_target_diagnostic: bool = True
+    prescreen_min_t: Optional[float] = None
     target_mode: Literal["abs", "proj"] = "proj"
     trend_sma_mult: float = 2.0
 
@@ -687,6 +712,18 @@ class AlphaConfig:
         self.trend_sma_mult = float(self.trend_sma_mult)
         if self.trend_sma_mult <= 0:
             raise ValueError(f"trend_sma_mult must be > 0, got {self.trend_sma_mult}.")
+        if self.prescreen_min_t is not None:
+            self.prescreen_min_t = float(self.prescreen_min_t)
+            if not (self.prescreen_min_t >= 0.0):
+                raise ValueError(
+                    f"prescreen_min_t must be >= 0 or None, got {self.prescreen_min_t}."
+                )
+            if self.fixed_target is not None:
+                raise ValueError(
+                    "prescreen_min_t cannot be used with fixed_target: the "
+                    "pre-screen skips the target derivation, which fixed-target "
+                    "mode does not perform. Set prescreen_min_t=None."
+                )
         # Back-compat: a legacy 4-tuple (ic, lift, cohens_d, breadth) is upgraded
         # to the 5-tuple (ic, lift, cohens_d, z, breadth) with a default z weight.
         w = tuple(float(x) for x in self.score_weights)
@@ -877,6 +914,13 @@ class AlphaContract:
     # rotation_threshold : q(1-alpha) null bar used for this run's best statistic.
     rotation_p: Optional[float] = None
     rotation_threshold: Optional[float] = None
+    # False when the search-level null that annotated rotation_p is not a
+    # valid test (Alpha Discovery's pre-screen was on, #312): Rule Discovery
+    # then treats the rotation gate as not cleared.  None = not annotated.
+    rotation_valid: Optional[bool] = None
+    # True when the candidate was discarded by AlphaConfig.prescreen_min_t
+    # before its target derivation (REJECTED, no grade, no measurements).
+    prescreened: bool = False
     # Structural timescale of the event (EventCandidate.dominant_window):
     # the slowest indicator/transform window in the conditioning info, in
     # bars.  Recorded for audit (e.g. h* vs window analyses) and used by the

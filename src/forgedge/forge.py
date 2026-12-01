@@ -862,6 +862,16 @@ def forge(
     # Fused search-level null (#300): only when the fast null is what runs —
     # an explicit RotationCalibrator supersedes it.
     fuse_null = _FUSE_FAST_NULL and fast_null and rotation_calibration is None
+    # Experimental M2 pre-screen (#312): the fast null then runs on the
+    # survivors only, so it is not a valid test of the search.
+    prescreen_on = cfg.prescreen_min_t is not None
+
+    def _screened(a: AlphaDiscovery) -> str:
+        n_s = getattr(a, "n_prescreened", 0)
+        return (
+            f" ({n_s} pre-screened at prescreen_min_t={cfg.prescreen_min_t})"
+            if prescreen_on else ""
+        )
     search_acc: Optional[SearchNullAccumulator] = None
     if not two_pass_composition:
         report.stage(f"M2 Alpha Discovery — evaluating {len(alpha_candidates)} candidate(s)…")
@@ -875,7 +885,10 @@ def forge(
         )
         contracts = ad.run()
         promoted = ad.promoted_contracts()
-        report.stage(f"M2 Alpha Discovery — {len(promoted)}/{len(contracts)} promoted")
+        report.stage(
+            f"M2 Alpha Discovery — {len(promoted)}/{len(contracts)} promoted"
+            + _screened(ad)
+        )
     else:
         # Two-pass, grade-guided composition (issue #254) — see
         # docs/analysis/issue_254_two_pass_composition_plan.md for the design.
@@ -906,7 +919,10 @@ def forge(
         contracts_pass1 = ad_pass1.run()
         grading_candidates = alpha_candidates
         grading_contracts = contracts_pass1
-        report.stage(f"M2 pass 1 — {len(contracts_pass1)} candidate(s) graded")
+        report.stage(
+            f"M2 pass 1 — {len(contracts_pass1)} candidate(s) graded"
+            + _screened(ad_pass1)
+        )
         _t_pass1_end = time.perf_counter()
 
         gate_for_composition = ConsistencyGate(
@@ -940,6 +956,7 @@ def forge(
         report.stage(
             f"M2 pass 2 — {len(promoted)}/{len(contracts)} promoted"
             + (f" ({reused} target derivation(s) reused from pass 1)" if reused else "")
+            + _screened(ad)
         )
         _t_pass2_end = time.perf_counter()
 
@@ -972,6 +989,7 @@ def forge(
         m2_promoted=len(promoted),
         m2_return_tests=getattr(ad, "n_return_tests", 0),
         m2_pass1_candidates=len(grading_candidates) if grading_candidates is not None else 0,
+        m2_prescreened=getattr(ad, "n_prescreened", 0),
     )
     report.stage(ledger.describe())
 
@@ -1001,17 +1019,27 @@ def forge(
             # same candidate set and statistic as FastRotationNull, no FFT.
             report.stage("Fast rotation null — exact search-level null (fused in M2)…")
             cal_report = search_null_report(
-                search_acc.best, search_acc.n_used, promoted, alpha=context.alpha
+                search_acc.best, search_acc.n_used, promoted, alpha=context.alpha,
+                valid=not prescreen_on,
             )
         else:
             report.stage("Fast rotation null — exact search-level null (all offsets)…")
             cal_report = FastRotationNull(
                 alpha_frame, alpha_candidates, cfg, time_budget=time_budget
-            ).run(promoted, alpha=context.alpha)
+            ).run(promoted, alpha=context.alpha, valid=not prescreen_on)
         report.stage(
             f"Fast rotation null — search p={cal_report.tippett_p:.4f}, "
             f"{len(cal_report.survivors)}/{len(promoted)} above null bar"
+            + (" — NOT A VALID TEST (M2 pre-screen active)" if prescreen_on else "")
         )
+    if prescreen_on and rotation_calibration is None:
+        # Whatever the fast null did (or if it was switched off), a session
+        # with the pre-screen on has no valid search-level test: Rule
+        # Discovery caps every verdict at PARTIAL-EDGE (#312).  The explicit
+        # RotationCalibrator re-runs Alpha Discovery — screen included — on
+        # every draw, so it does replicate the selection and stays valid.
+        for c in promoted:
+            c.rotation_valid = False
 
     # ── Modulo 3 — Rule Discovery ─────────────────────────────────────────
     by_id = {c.event_id: c for c in candidates}

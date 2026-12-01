@@ -1569,6 +1569,24 @@ def _check_split(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
             f"condividere un asse solo.")
 
 
+def _check_prescreen(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
+    """#312 — the experimental M2 pre-screen invalidates the search-level null."""
+    got = _need(values, "alpha.prescreen_min_t")
+    if got is None:
+        return None
+    tau = float(got[0])
+    msg = (f"AlphaConfig.prescreen_min_t={tau:g}: pre-screen sperimentale attivo. "
+           f"Il rotation null di ricerca (FastRotationNull) è calcolato solo sui "
+           f"candidati sopravvissuti e non è un test valido: rotation_p e "
+           f"tippett_p sono ottimistici e Rule Discovery limita ogni verdetto a "
+           f"PARTIAL-EDGE. Solo uso esplorativo: l'arbitro finale è un hold-out vero.")
+    tr = values.get("alpha.train_ratio", _MISSING)
+    if tr is not _MISSING and is_set(tr) and tr is not None and float(tr) >= 1.0:
+        msg += (" Attenzione: alpha.train_ratio=1 non lascia alcun periodo OOS — "
+                "manca l'hold-out che questo uso richiede.")
+    return msg
+
+
 def _check_registry_pf(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
     """F8 — the cross-ticker bar versus the bar that admitted the rule."""
     got = _need(values,
@@ -1759,6 +1777,9 @@ def _statistical_constraints() -> List[Constraint]:
         Constraint(code="split_disagreement", level="WARN", stage=STRUCTURAL,
                    free=("event_discovery.train_ratio", "alpha.train_ratio"),
                    check=_check_split),
+        Constraint(code="m2_prescreen_active", level="WARN", stage=STRUCTURAL,
+                   free=("alpha.prescreen_min_t", "alpha.train_ratio"),
+                   check=_check_prescreen),
         Constraint(code="registry_stricter_than_m3", level="WARN", stage=STATISTICAL,
                    free=("registry.cross_pf_threshold",
                          "rule_discovery.criteria.partial_min_profit_factor"),

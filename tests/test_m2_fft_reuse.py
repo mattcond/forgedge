@@ -81,10 +81,10 @@ def _fast_null_best(frame, cands, cfg, budget, monkeypatch):
     captured = {}
     orig = fast_null_mod.search_null_report
 
-    def spy(best, n_used, promoted, alpha=0.05):
+    def spy(best, n_used, promoted, alpha=0.05, **kw):
         captured["best"] = None if best is None else best.copy()
         captured["n_used"] = n_used
-        return orig(best, n_used, promoted, alpha)
+        return orig(best, n_used, promoted, alpha, **kw)
 
     monkeypatch.setattr(fast_null_mod, "search_null_report", spy)
     report = FastRotationNull(frame, cands, cfg, time_budget=budget).run([])
