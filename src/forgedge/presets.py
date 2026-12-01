@@ -356,8 +356,7 @@ def forge_preset(
         ``event_counting``, ``tpm_mode``, ``tpm_tolerance``.
 
         M2: ``min_lift``, ``min_cohens_d``, ``fdr_q``, ``oos_max_p``,
-        ``horizon_grid``, ``bars_per_day``, ``prescreen_min_t`` (experimental
-        pre-screen, #312 — off unless given; no preset enables it).
+        ``horizon_grid``, ``bars_per_day``.
 
         M3: ``rd_min_tpm``, ``min_profit_factor``, ``min_win_rate``,
         ``min_pf_score_tpm``, ``min_fill_rate_opt``.
@@ -468,9 +467,6 @@ def forge_preset(
     min_cohens_d = overrides.pop("min_cohens_d", spec["min_cohens_d"])
     fdr_q = overrides.pop("fdr_q", spec["fdr_q"])
     oos_max_p = overrides.pop("oos_max_p", spec["oos_max_p"])
-    # Experimental, off in every preset (#312): only an explicit override
-    # turns it on, since it invalidates the search-level rotation null.
-    prescreen_min_t = overrides.pop("prescreen_min_t", None)
 
     alpha_cfg = AlphaConfig(
         asset=asset,
@@ -485,7 +481,6 @@ def forge_preset(
             fdr_q=fdr_q,
             oos_max_p=oos_max_p,
         ),
-        prescreen_min_t=prescreen_min_t,
     )
 
     # ── M3: RuleDiscovery ────────────────────────────────────────────────

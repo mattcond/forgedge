@@ -87,11 +87,6 @@ class CalibrationReport:
     survivors : list[AlphaContract]
         Promoted contracts whose winning in-sample statistic exceeds
         the q(1-alpha) null bar.
-    valid : bool
-        ``False`` when the null is not a formally valid test of the search —
-        it was computed on the survivors of Alpha Discovery's pre-screen
-        (``AlphaConfig.prescreen_min_t``, #312), so its bar is too low and
-        its p-values optimistic.  Exploratory reading only.
     """
 
     k: int
@@ -104,7 +99,6 @@ class CalibrationReport:
     tippett_min_p_real: float
     tippett_best_stat: str
     survivors: List["AlphaContract"] = field(default_factory=list)
-    valid: bool = True
 
     def summary(self) -> str:
         """Return a human-readable calibration summary."""
@@ -141,10 +135,4 @@ class CalibrationReport:
             f"  ({'SEPARATES' if self.tippett_p < self.alpha else 'borderline' if self.tippett_p < 0.10 else 'weak'})",
             f"Survivors above null bar        : {len(self.survivors)}",
         ]
-        if not self.valid:
-            lines += [
-                "",
-                "NOT A VALID TEST: computed on the survivors of the M2 pre-screen "
-                "(prescreen_min_t) — p-values are optimistic; exploratory only.",
-            ]
         return "\n".join(lines)

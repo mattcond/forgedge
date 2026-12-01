@@ -1125,15 +1125,7 @@ class RuleDiscovery:
         # multiple-testing surface of its own discovery session.  Inert when
         # the contract carries no annotation.
         rot_p = getattr(self.contract, "rotation_p", None)
-        if getattr(self.contract, "rotation_valid", None) is False:
-            # The null was computed on the survivors of M2's pre-screen
-            # (#312): its p-values are optimistic, so it cannot clear a full
-            # EDGE whatever rotation_p reads.
-            edge_block.append(
-                "search-level rotation null not valid (M2 pre-screen active: "
-                "prescreen_min_t) — exploratory run, hold-out is the arbiter"
-            )
-        elif rot_p is not None and np.isfinite(rot_p) and rot_p > cr.max_rotation_p:
+        if rot_p is not None and np.isfinite(rot_p) and rot_p > cr.max_rotation_p:
             edge_block.append(
                 f"search-level rotation null not cleared "
                 f"(rotation_p={rot_p:.4f} > {cr.max_rotation_p})"

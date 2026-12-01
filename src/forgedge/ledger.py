@@ -75,10 +75,6 @@ class HypothesisLedger:
     # against — pass 2's pooled candidates in two-pass mode — so this field
     # is purely descriptive, not part of `m2_surface`'s own computation.
     m2_pass1_candidates: int = 0
-    # Candidates of the final M2 pass discarded by the experimental
-    # pre-screen (AlphaConfig.prescreen_min_t, #312) — still counted in the
-    # surface: the screen looked at them.  Descriptive only.
-    m2_prescreened: int = 0
 
     @property
     def m2_surface(self) -> int:
@@ -114,8 +110,6 @@ class HypothesisLedger:
             f"{self.m1_candidates} pooled for pass 2]"
             if self.m2_pass1_candidates else ""
         )
-        if self.m2_prescreened:
-            two_pass += f" [pre-screen: {self.m2_prescreened} discarded before M2]"
         return (
             f"hypothesis surface: {self.m1_candidates} candidates × "
             f"{grid} = {self.m2_surface} return-tests; "

@@ -132,7 +132,6 @@ class FastRotationNull:
         self,
         promoted: List[AlphaContract],
         alpha: float = 0.05,
-        valid: bool = True,
     ) -> CalibrationReport:
         """Compute the exact null of the search statistic and annotate contracts.
 
@@ -145,10 +144,6 @@ class FastRotationNull:
             ``rotation_threshold`` (the q(1−alpha) null bar).
         alpha : float
             Type-I error target for the null bar.  Default 0.05.
-        valid : bool
-            ``False`` marks the report (and each annotated contract's
-            ``rotation_valid``) as not a formally valid test — set by
-            ``forge()`` when Alpha Discovery's pre-screen was on (#312).
 
         Returns
         -------
@@ -170,7 +165,7 @@ class FastRotationNull:
         split = budget.split
 
         if split < 4:
-            return search_null_report(None, 0, promoted, alpha, valid=valid)
+            return search_null_report(None, 0, promoted, alpha)
 
         # ── In-sample forward log-returns, exactly as AlphaDiscovery.run ──
         fwd, logfwd = purged_forward_returns(close, horizons, budget)
@@ -216,7 +211,7 @@ class FastRotationNull:
             np.fmax(best, search_score(boot, den, sd), out=best)
             n_used += 1
 
-        return search_null_report(best, n_used, promoted, alpha, valid=valid)
+        return search_null_report(best, n_used, promoted, alpha)
 
 
 def search_null_report(
@@ -224,7 +219,6 @@ def search_null_report(
     n_used: int,
     promoted: List[AlphaContract],
     alpha: float = 0.05,
-    valid: bool = True,
 ) -> CalibrationReport:
     """Build the search-level report from the per-offset statistic ``S(k)``.
 
@@ -234,20 +228,13 @@ def search_null_report(
     ``rotation_threshold``.  Shared by :meth:`FastRotationNull.run` and the
     fused path of ``forge()`` (where ``S(k)`` is accumulated during Alpha
     Discovery by a :class:`~forgedge.alpha_discovery.rotation_cache.SearchNullAccumulator`).
-
-    ``valid=False`` (Alpha Discovery's pre-screen was on, #312) flags the
-    report and sets ``rotation_valid=False`` on every promoted contract, which
-    Rule Discovery reads as "rotation gate not cleared".
     """
-    for c in promoted:
-        if hasattr(c, "rotation_valid"):
-            c.rotation_valid = bool(valid)
     report_nan = CalibrationReport(
         k=0, alpha=alpha, real_stats={"abs_z": float("nan")},
         null_arrays={"abs_z": []}, per_stat_p={"abs_z": float("nan")},
         null_q={"abs_z": float("nan")}, tippett_p=float("nan"),
         tippett_min_p_real=float("nan"), tippett_best_stat="abs_z",
-        survivors=[], valid=bool(valid),
+        survivors=[],
     )
     if best is None:
         return report_nan
@@ -295,5 +282,4 @@ def search_null_report(
         tippett_min_p_real=p_search,
         tippett_best_stat="abs_z",
         survivors=survivors,
-        valid=bool(valid),
     )

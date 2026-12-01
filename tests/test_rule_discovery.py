@@ -1905,21 +1905,6 @@ class TestSearchLevelGates:
         finally:
             c.rotation_p = old
 
-    def test_invalid_rotation_null_caps_edge_even_with_low_p(self, edge_case):
-        # M2 pre-screen on (#312): the null is not a valid test, so no full
-        # EDGE whatever rotation_p reads — and even with no rotation_p at all.
-        ed, c, cand = edge_case
-        old_p, old_v = c.rotation_p, c.rotation_valid
-        try:
-            for p in (0.001, None):
-                c.rotation_p = p
-                c.rotation_valid = False
-                resp = RuleDiscovery(ed.df, c, cand).run()
-                assert resp.verdict == "PARTIAL-EDGE"
-                assert any("pre-screen" in r for r in resp.rejection_reasons)
-        finally:
-            c.rotation_p, c.rotation_valid = old_p, old_v
-
     def test_missing_rotation_p_is_inert(self, edge_case):
         ed, c, cand = edge_case
         assert c.rotation_p is None  # standalone pipeline never annotated it

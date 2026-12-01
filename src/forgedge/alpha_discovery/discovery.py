@@ -276,7 +276,6 @@ class AlphaDiscovery:
         self.market_structure: Optional[MarketStructure] = None
         self.split_idx: Optional[int] = None
         self.n_return_tests: int = 0  # Σ per-candidate horizon-grid sizes
-        self.n_prescreened: int = 0   # candidates discarded by prescreen_min_t
 
     # ------------------------------------------------------------------
     # Public interface
@@ -371,10 +370,6 @@ class AlphaDiscovery:
         purge_by_h = {h: budget.purge_slice(h) for h in all_h}
         seen_keys = set()
 
-        # ── Experimental pre-screen (#312, off by default) ────────────────
-        prescreen_t = cfg.prescreen_min_t
-        self.n_prescreened = 0
-
         # ── Per-candidate derivation + measurement ───────────────────────
         base_idx = [all_h.index(h) for h in horizons]
         measured = []
@@ -399,18 +394,6 @@ class AlphaDiscovery:
                 cnt_c, sum_c = cnt_t[idx], sum_t[idx]
 
             active_is = active[:split]
-            if prescreen_t is not None:
-                max_t, t_int = self._prescreen_stats(
-                    active_is, v_c, l_c, cnt_c, sum_c, cand_hs,
-                )
-                best_t = max(max_t, t_int)
-                if best_t < prescreen_t or best_t == 0.0:
-                    # Discarded before the FFT: a lightweight REJECTED
-                    # contract, no measurement, no search-null contribution.
-                    self.n_prescreened += 1
-                    measured.append((cand, None, (max_t, t_int), None, None, None))
-                    continue
-
             key = None
             if cache is not None or acc is not None:
                 key = RotationNullCache.key(
@@ -502,9 +485,7 @@ class AlphaDiscovery:
             acc.valid = False
 
         # ── Multiple-testing control across all candidates (Section 13) ──
-        # A pre-screened candidate stays in the BH denominator with p = 1, so
-        # the screen never makes the cross-candidate correction more lenient.
-        p_values = [m[3].p_value if m[1] is not None else 1.0 for m in measured]
+        p_values = [m[3].p_value for m in measured]
         fdr_mask = stats.benjamini_hochberg(p_values, cfg.thresholds.fdr_q)
 
         # ── Compile contracts ────────────────────────────────────────────
@@ -512,9 +493,6 @@ class AlphaDiscovery:
         for idx, ((cand, derived, ic_res, ev_stats, regime_res, oos_res), fdr_ok) in (
             enumerate(zip(measured, fdr_mask))
         ):
-            if derived is None:
-                contracts.append(self._prescreened_contract(idx, cand, *ic_res))
-                continue
             score = self._score(ic_res, ev_stats, regime_res, derived, oos_res)
             contract = self._build_contract(
                 idx, cand, derived, ic_res, ev_stats, regime_res, oos_res,
@@ -879,136 +857,6 @@ class AlphaDiscovery:
             statistically_weak=ft.horizon not in diag.h_sig,
             data_derived_horizon_h=diag.holding_period_h,
             data_derived_sell_pct=diag.sell_pct,
-        )
-
-    @staticmethod
-    def _prescreen_stats(
-        active_is: np.ndarray,
-        valid_is: np.ndarray,
-        L0: np.ndarray,
-        cnt_t: np.ndarray,
-        sum_t: np.ndarray,
-        horizons: List[int],
-    ) -> Tuple[float, float]:
-        """Inexpensive analytic statistics for the pre-screen (#312).
-
-        Returns ``(max_h |T_h|, |T_int|)``:
-
-        * ``T_h = Δ_h / (σ_cond,h / √n_h)`` — the excess log-return over the
-          active∩valid bars divided by its naive standard error.  It treats
-          overlapping forward windows as independent, so on clustered events
-          it is *typically* larger than the rotation-null ``|z_h|`` M2 uses
-          (median ratio ≈ 1.1 on the reference data) — but not always (down
-          to ≈ 0.5×): a heuristic, not a bound.
-        * ``T_int`` — the same construction for the integrated per-bar rate
-          ``Σ_h (w_h / h) Δ_h`` that the AUC route
-          (:meth:`_auc_significance`) tests, over the horizons with a finite
-          ``Δ_h``; its standard error is that of the per-bar weighted sum
-          over the active bars valid at all of them.
-
-        A horizon with fewer than two active∩valid bars (no usable ``z_h`` in
-        M2 either) contributes ``0`` to ``max_h |T_h|``; a zero standard error
-        with a non-zero excess gives ``inf`` (kept), and so does an integrated
-        profile with too few bars for an analytic scale (the AUC route may
-        still test it).
-        """
-        a = np.asarray(active_is, dtype=bool)
-        La = L0[a]
-        Va = valid_is[a]
-        cnt = Va.sum(axis=0).astype(float)
-        s1 = La.sum(axis=0)
-        s2 = (La * La).sum(axis=0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            mu_base = np.where(cnt_t > 0, sum_t / np.maximum(cnt_t, 1), np.nan)
-            mean = np.where(cnt > 0, s1 / np.maximum(cnt, 1), np.nan)
-            delta = mean - mu_base
-            var = np.maximum((s2 - cnt * mean * mean) / (cnt - 1.0), 0.0)
-            se = np.sqrt(var / cnt)
-            t = np.where(cnt >= 2, delta / se, np.nan)
-        t = np.where(np.isnan(t), 0.0, np.abs(t))
-        max_t = float(t.max()) if t.size else 0.0
-
-        t_int = 0.0
-        finite = np.isfinite(delta)
-        if int(finite.sum()) >= 2:
-            h_f = np.asarray(horizons, dtype=float)[finite]
-            c = AlphaDiscovery._trapz_weights(h_f) / h_f
-            num = float((c * delta[finite]).sum())
-            rows = Va[:, finite].all(axis=1)
-            n_i = int(rows.sum())
-            if n_i >= 2:
-                y = La[rows][:, finite] @ c
-                sd = float(np.std(y, ddof=1))
-                if sd > 0:
-                    t_int = abs(num) / (sd / math.sqrt(n_i))
-                elif num != 0.0:
-                    t_int = float("inf")
-            elif num != 0.0:
-                # Too few bars valid at every horizon for an analytic scale:
-                # keep (the AUC test may still find the profile significant).
-                t_int = float("inf")
-        return max_t, t_int
-
-    def _prescreened_contract(
-        self, idx: int, cand: EventCandidate, max_t: float, t_int: float
-    ) -> AlphaContract:
-        """Lightweight ``REJECTED`` contract for a pre-screened candidate.
-
-        No measurement ran: statistics are ``nan``, the grade is empty (so
-        grade-guided composition never pairs it), and the reason names the
-        screen and its statistics.
-        """
-        cfg = self.config
-        nan = float("nan")
-        h0 = int(cfg.horizon_grid[0]) if cfg.horizon_grid else 1
-        derived = DerivedTarget(
-            holding_period_h=h0, sell_pct=nan, direction="undetermined",
-            mean_advantage=nan,
-        )
-        comp0 = cand.components[0]
-        ic = ICResult(feature=comp0.source_feature, ic=nan, p_value=nan, n=0)
-        ev = EventStats(
-            n_activations=0, win_rate=nan, base_rate=nan, lift=nan,
-            fwd_return_mean=nan, cohens_d=nan, t_stat=nan, p_value=nan,
-        )
-        regime = RegimeAnalysis(
-            per_regime=[], dependency_type="unknown", active_regimes=[],
-            weak_regimes=[], regime_breadth=0.0,
-        )
-        score = AlphaScore(
-            ic_magnitude=nan, lift=nan, cohens_d=nan, regime_breadth=0.0,
-            composite_score=nan, grade="",
-        )
-        return AlphaContract(
-            alpha_id=self._alpha_id(idx),
-            version="1.0",
-            discovery_date=self._discovery_date(),
-            status="REJECTED",
-            asset=cfg.asset,
-            exchange=cfg.exchange,
-            timeframe=cfg.timeframe,
-            direction="undetermined",
-            fee_per_side=cfg.fee_per_side,
-            event_candidate_id=cand.event_id,
-            event_expression=cand.expression,
-            pattern_family=self._pattern_family(self.market_structure),
-            derived_target=derived,
-            base_rate=nan,
-            underlying_feature=ic,
-            event_stats=ev,
-            market_structure=self.market_structure,
-            regime_analysis=regime,
-            alpha_score=score,
-            oos_validation=None,
-            promoted=False,
-            rejection_reasons=[
-                f"pre-screened (max|T_h|={max_t:.3f}, |T_int|={t_int:.3f} "
-                f"< prescreen_min_t={cfg.prescreen_min_t})"
-            ],
-            diagnostics=[],
-            fdr_promoted=False,
-            dominant_window=cand.dominant_window(),
-            prescreened=True,
         )
 
     @staticmethod
