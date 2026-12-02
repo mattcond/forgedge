@@ -1217,3 +1217,52 @@ class TestGradePairingCapConstraint:
     def test_silent_without_a_grade_pairing_config(self):
         rep = config_report(ctx=_ctx())
         assert "grade_pairing_cap_incoherent" not in _codes(rep)
+
+
+class TestKpiWidth:
+    """#310 — a wide KPI Table (typically multi-timeframe) is flagged."""
+
+    @staticmethod
+    def _frame(n_base, n_mtf=0, n=50):
+        import numpy as np
+        rng = np.random.default_rng(0)
+        cols = {"open_dt": pd.date_range("2024-01-01", periods=n, freq="1h"),
+                "regime": ["A"] * n, "regime_stable": [True] * n}
+        for i in range(n_base):
+            cols[f"k{i}"] = rng.random(n)
+        for i in range(n_mtf):
+            cols[f"k{i}_SUC4H" if i % 2 else f"k{i}_SUR1D"] = rng.random(n)
+        return pd.DataFrame(cols)
+
+    def test_from_frame_counts_numeric_and_mtf_columns(self):
+        ctx = PipelineContext.from_frame(self._frame(10, 6), timeframe="1H")
+        assert ctx.n_kpi_columns == 16
+        assert ctx.n_mtf_columns == 6
+
+    def test_silent_below_threshold(self):
+        ctx = PipelineContext.from_frame(self._frame(150), timeframe="1H")
+        assert "kpi_width_high" not in _codes(
+            config_report(DiscoveryConfig(), None, None, ctx=ctx))
+
+    def test_warns_above_threshold_with_estimate(self):
+        ctx = PipelineContext.from_frame(self._frame(120, 100), timeframe="1H")
+        rep = config_report(DiscoveryConfig(), None, None, ctx=ctx)
+        assert "kpi_width_high" in _codes(rep)
+        msg = _message(rep, "kpi_width_high")
+        assert "220" in msg and "100 riaggregate" in msg
+        assert "61.800" in msg            # 390*120 + 150*100
+        assert "24.090" in msg            # 220*219/2
+        finding = next(f for f in rep.findings if f.code == "kpi_width_high")
+        assert finding.level == "WARN"
+
+    def test_threshold_is_configurable(self):
+        ctx = PipelineContext.from_frame(self._frame(120, 100), timeframe="1H")
+        assert "kpi_width_high" not in _codes(
+            config_report(DiscoveryConfig(kpi_width_warn=300), None, None, ctx=ctx))
+        ctx = PipelineContext.from_frame(self._frame(60), timeframe="1H")
+        assert "kpi_width_high" in _codes(
+            config_report(DiscoveryConfig(kpi_width_warn=50), None, None, ctx=ctx))
+
+    def test_silent_without_data(self):
+        assert "kpi_width_high" not in _codes(
+            config_report(DiscoveryConfig(), None, None, ctx=_ctx()))

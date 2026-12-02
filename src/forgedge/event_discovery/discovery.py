@@ -194,6 +194,14 @@ class DiscoveryConfig:
         sets ``True`` explicitly on its own default config rather than relying
         on this one. Set it per use, not globally, for any other caller that
         reads ``.raw_events``.
+    kpi_width_warn : int
+        Above this many numeric KPI columns, :func:`~forgedge.config_report`
+        (and ``forge()``'s own report) raises the ``kpi_width_high`` warning
+        with an estimate of M1's raw events and candidate column pairs
+        (#310: multi-timeframe columns multiply the table).  Advisory only —
+        nothing is capped.  Default ``200``: the default KPI Builder table
+        (~120 numeric columns) plus five higher timeframes with the reduced
+        indicator set stays below it.
     """
 
     gate_params: GateParams = field(default_factory=GateParams)
@@ -207,6 +215,7 @@ class DiscoveryConfig:
     diversity_threshold: float = 0.85
     indicator_lag_cross_lags: tuple[int, ...] = (1, 3)
     retain_raw_events: bool = False
+    kpi_width_warn: int = 200
 
 
 class EventDiscovery:
