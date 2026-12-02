@@ -94,6 +94,9 @@ __all__ = [
 
 _TF_RE = re.compile(r"^(\d+)\s*([a-zA-Z]+)$")
 
+# Re-aggregated higher-timeframe KPI column (#310): `<stem>_SU<C|R><TF>`.
+_MTF_COL_RE = re.compile(r"_SU[CR]\d+(?:m|H|D|W|MO)$")
+
 _UNIT_MINUTES = {
     "m": 1, "min": 1,
     "h": 60, "H": 60,
@@ -368,6 +371,11 @@ class PipelineContext:
         compares the two and reports a disagreement (F5).  ``None`` when the
         context was not built from a frame, or the frame had no usable
         timestamps.
+    n_kpi_columns, n_mtf_columns : int
+        Numeric KPI columns of the frame (timestamp and regime columns
+        excluded), and how many of them are re-aggregated higher-timeframe
+        columns (``*_SUC<TF>`` / ``*_SUR<TF>``, #310).  Data facts read by the
+        ``kpi_width_high`` check only; ``0`` without a frame.
     """
 
     timeframe: str = "1H"
@@ -392,6 +400,8 @@ class PipelineContext:
     n_bars: int = 0
     span_months: float = 0.0
     inferred_bar_hours: Optional[float] = None
+    n_kpi_columns: int = 0
+    n_mtf_columns: int = 0
 
     # -- bar arithmetic ------------------------------------------------
 
@@ -453,8 +463,16 @@ class PipelineContext:
             span_days = (s.iloc[-1] - s.iloc[0]).total_seconds() / 86400.0
             span_months = max(span_days / 30.0, 0.0)
             inferred_bar_hours = measure_bar_hours(frame, timestamp_col)
+        n_kpi_columns = n_mtf_columns = 0
+        if hasattr(frame, "select_dtypes"):
+            skip = {timestamp_col, overrides.get("regime_col", cls.regime_col),
+                    overrides.get("regime_stable_col", cls.regime_stable_col)}
+            numeric = [c for c in frame.select_dtypes("number").columns if c not in skip]
+            n_kpi_columns = len(numeric)
+            n_mtf_columns = sum(1 for c in numeric if _MTF_COL_RE.search(str(c)))
         return cls(timeframe=timeframe, n_bars=n_bars, span_months=span_months,
-                   inferred_bar_hours=inferred_bar_hours, **overrides)
+                   inferred_bar_hours=inferred_bar_hours, n_kpi_columns=n_kpi_columns,
+                   n_mtf_columns=n_mtf_columns, **overrides)
 
 
 # ---------------------------------------------------------------------------
@@ -1577,6 +1595,41 @@ def _check_split(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
             f"condividere un asse solo.")
 
 
+#: Raw M1 events per KPI column, measured on 1H crypto tables (#310): a base
+#: column feeds every same-family pairing and transform (~390 events on the
+#: default KPI Builder table), a re-aggregated column pairs only within its
+#: own timeframe (~150).  Order-of-magnitude estimates for the warning text.
+_EVENTS_PER_BASE_COLUMN = 390
+_EVENTS_PER_MTF_COLUMN = 150
+
+
+def _check_kpi_width(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
+    """#310 — a wide KPI Table multiplies M1's events and pairings."""
+    got = _need(values, "event_discovery.kpi_width_warn")
+    if got is None or not ctx.n_kpi_columns:
+        return None
+    limit = int(got[0])
+    n, n_mtf = int(ctx.n_kpi_columns), int(ctx.n_mtf_columns)
+    if n <= limit:
+        return None
+    est = _EVENTS_PER_BASE_COLUMN * (n - n_mtf) + _EVENTS_PER_MTF_COLUMN * n_mtf
+    pairs = n * (n - 1) // 2
+
+    def _it(x: int) -> str:
+        return f"{x:,}".replace(",", ".")
+
+    mtf = f", di cui {n_mtf} riaggregate da timeframe superiori (_SU…)" if n_mtf else ""
+    return (
+        f"La KPI Table ha {n} colonne numeriche{mtf}, sopra la soglia "
+        f"DiscoveryConfig.kpi_width_warn={limit}. Stima (ordine di grandezza): "
+        f"~{_it(est)} eventi generati da M1 e {_it(pairs)} coppie di colonne "
+        "candidate al pairing: tempo e memoria crescono di conseguenza "
+        "(StepWiseDiscovery è già andato in OOM su tabelle larghe). Ridurre i "
+        "timeframe o gli indicatori (MultiTimeframeConfig.indicators), oppure "
+        "alzare la soglia se è voluto."
+    )
+
+
 def _check_registry_pf(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
     """F8 — the cross-ticker bar versus the bar that admitted the rule."""
     got = _need(values,
@@ -1767,6 +1820,9 @@ def _statistical_constraints() -> List[Constraint]:
         Constraint(code="split_disagreement", level="WARN", stage=STRUCTURAL,
                    free=("event_discovery.train_ratio", "alpha.train_ratio"),
                    check=_check_split),
+        Constraint(code="kpi_width_high", level="WARN", stage=STRUCTURAL,
+                   free=("event_discovery.kpi_width_warn",),
+                   check=_check_kpi_width),
         Constraint(code="registry_stricter_than_m3", level="WARN", stage=STATISTICAL,
                    free=("registry.cross_pf_threshold",
                          "rule_discovery.criteria.partial_min_profit_factor"),
