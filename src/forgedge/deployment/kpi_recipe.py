@@ -57,7 +57,10 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from ..kpi_builder.multi_timeframe import mtf_min_history, split_mtf_suffix
+
 from ..kpi_builder import (
+    MultiTimeframeConfig,
     DEFAULT_CONFIG,
     build_features,
     candle_features,
@@ -137,6 +140,15 @@ class KpiRecipe:
     base_columns : list of str
         Raw candle columns the recipe treats as given (never rebuilt);
         :meth:`rebuild` keeps those present in the candles and drops the rest.
+    multi_timeframe : dict or None
+        :meth:`MultiTimeframeConfig.to_dict` restricted to what the event
+        reads from re-aggregated (``_SUC<TF>``/``_SUR<TF>``) columns — base
+        timeframe, timeframes, mode, completeness threshold and indicators;
+        the anchors are fixed by the KPI Builder (UTC, Monday, calendar
+        month) (#310).  ``None`` when no higher-timeframe column is read.
+    min_history_days : dict
+        Per higher timeframe, the days of base history needed before its
+        longest indicator is defined (an EMA 200 on 1W needs ~200 weeks).
     """
 
     build_features_config: dict = field(default_factory=dict)
@@ -146,6 +158,8 @@ class KpiRecipe:
     color: bool = False
     unresolved_columns: List[str] = field(default_factory=list)
     base_columns: List[str] = field(default_factory=lambda: list(DEFAULT_BASE_COLS))
+    multi_timeframe: Optional[dict] = None
+    min_history_days: Dict[str, float] = field(default_factory=dict)
 
     @property
     def is_complete(self) -> bool:
@@ -174,6 +188,8 @@ class KpiRecipe:
             "color": bool(self.color),
             "unresolved_columns": list(self.unresolved_columns),
             "base_columns": list(self.base_columns),
+            "multi_timeframe": dict(self.multi_timeframe) if self.multi_timeframe else None,
+            "min_history_days": dict(self.min_history_days),
         }
 
     def to_json(self, **kwargs) -> str:
@@ -204,6 +220,8 @@ class KpiRecipe:
             color=bool(data.get("color", False)),
             unresolved_columns=list(data.get("unresolved_columns") or []),
             base_columns=list(data.get("base_columns") or DEFAULT_BASE_COLS),
+            multi_timeframe=(dict(data["multi_timeframe"]) if data.get("multi_timeframe") else None),
+            min_history_days=dict(data.get("min_history_days") or {}),
         )
 
     @classmethod
@@ -250,6 +268,16 @@ class KpiRecipe:
             for conf in self.build_features_config.values()
             for col in conf["params"]["columns"]
         }
+        mtf = None
+        if self.multi_timeframe:
+            mtf = MultiTimeframeConfig.from_dict(self.multi_timeframe)
+            indicator_cols |= {
+                col
+                for conf in mtf.indicator_config().values()
+                for col in conf["params"]["columns"]
+            }
+            # Bucket aggregation reads the raw OHLCV columns.
+            indicator_cols |= {"open", "high", "low", "close", "volume"}
         keep = [timestamp_col] + [
             c for c in frame.columns
             if c != timestamp_col and (c in self.base_columns or c in indicator_cols)
@@ -260,6 +288,7 @@ class KpiRecipe:
             timestamp_col=timestamp_col,
             output_timestamp_col=timestamp_col,
             add_color=self.color,
+            multi_timeframe=mtf,
         )
         if self.candle_features:
             reduced = candle_features(reduced, order_on=timestamp_col)
@@ -450,6 +479,7 @@ def minimal_kpi_recipe(
     candidate,
     kpi_config: Union[Mapping, str, Path, None] = None,
     base_cols: Sequence[str] = DEFAULT_BASE_COLS,
+    multi_timeframe=None,
 ) -> KpiRecipe:
     """Minimal recipe recomputing only the KPI columns ``candidate`` references.
 
@@ -471,6 +501,11 @@ def minimal_kpi_recipe(
         ``enabled`` flag, so opt-in indicators (ATR, MACD, ...) resolve too.
     base_cols : sequence of str
         Raw columns taken as given (default timestamp + OHLCV).
+    multi_timeframe : MultiTimeframeConfig, dict or None
+        The multi-timeframe settings the KPI Table was built with (#310).
+        Re-aggregated columns (``*_SUC<TF>`` / ``*_SUR<TF>``) resolve only
+        against it — same mode, a listed timeframe, an indicator it
+        configures; without it they are reported as unresolved.
 
     Returns
     -------
@@ -489,10 +524,33 @@ def minimal_kpi_recipe(
     flags = {"candle": False, "pattern": False, "color": False}
     unresolved: List[str] = list(formulas)
     seen: set = set()
+    mtf = multi_timeframe
+    if mtf is not None and not isinstance(mtf, MultiTimeframeConfig):
+        mtf = MultiTimeframeConfig.from_dict(mtf)
+    mtf_index = _column_index(mtf.indicator_config()) if mtf is not None else {}
+    mtf_groups: Dict[str, Dict[str, list]] = {}
+    mtf_tfs: List[str] = []
 
     def _resolve(col: str) -> bool:
         if col in base:
             return True
+        sp = split_mtf_suffix(col)
+        if sp is not None:
+            stem, mode, tf = sp
+            entry = mtf_index.get(stem)
+            if mtf is not None and mode == mtf.mode and tf in mtf.timeframes and entry is not None:
+                name, src, group = entry
+                slot = mtf_groups.setdefault(name, {"columns": [], "groups": []})
+                if src not in slot["columns"]:
+                    slot["columns"].append(src)
+                if group not in slot["groups"]:
+                    slot["groups"].append(group)
+                if tf not in mtf_tfs:
+                    mtf_tfs.append(tf)
+                return True
+            if col not in unresolved:
+                unresolved.append(col)
+            return False
         if col in seen:
             return col not in unresolved
         seen.add(col)
@@ -528,16 +586,19 @@ def minimal_kpi_recipe(
     for col in native:
         _resolve(col)
 
-    build_cfg: Dict[str, dict] = {}
-    for name, slot in groups.items():
-        if name in _POSITIONAL_PERIOD_GROUPS:
-            periods = [p for group in slot["groups"] for p in group]  # ordered, intact groups
-        else:
-            periods = sorted({p for group in slot["groups"] for p in group})
-        build_cfg[name] = {
-            "enabled": True,
-            "params": {"periods": periods, "columns": sorted(slot["columns"])},
-        }
+    build_cfg = _config_from_groups(groups)
+    mtf_dict = None
+    min_hist: Dict[str, float] = {}
+    if mtf_groups:
+        needed = MultiTimeframeConfig(
+            base_timeframe=mtf.base_timeframe,
+            timeframes=[t for t in mtf.timeframes if t in mtf_tfs],
+            mode=mtf.mode,
+            min_bucket_completeness=mtf.min_bucket_completeness,
+            indicators=_config_from_groups(mtf_groups),
+        )
+        mtf_dict = needed.to_dict()
+        min_hist = mtf_min_history(needed)
 
     # A lag of a lag reads its parent lag column: apply shallower lags first.
     lag_reqs = sorted(
@@ -553,7 +614,24 @@ def minimal_kpi_recipe(
         color=flags["color"],
         unresolved_columns=list(dict.fromkeys(unresolved)),
         base_columns=list(base_cols),
+        multi_timeframe=mtf_dict,
+        min_history_days=min_hist,
     )
+
+
+def _config_from_groups(groups: Dict[str, Dict[str, list]]) -> Dict[str, dict]:
+    """``build_features`` config from ``{indicator: {columns, groups}}``."""
+    cfg: Dict[str, dict] = {}
+    for name, slot in groups.items():
+        if name in _POSITIONAL_PERIOD_GROUPS:
+            periods = [p for group in slot["groups"] for p in group]  # ordered, intact groups
+        else:
+            periods = sorted({p for group in slot["groups"] for p in group})
+        cfg[name] = {
+            "enabled": True,
+            "params": {"periods": periods, "columns": sorted(slot["columns"])},
+        }
+    return cfg
 
 
 # ---------------------------------------------------------------------------

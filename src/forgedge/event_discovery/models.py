@@ -835,7 +835,10 @@ class EventCandidate:
             tw = params.get("window")
             if tw:
                 w = max(w, int(tw))
-            for tok in re.findall(r"(\d+)", comp.source_feature or ""):
+            # The `_SU<mode><TF>` suffix of a re-aggregated column (#310) is
+            # a timeframe, not a window: strip it before reading integers.
+            name = re.sub(r"_SU[CR]\d+(?:m|H|D|W|MO)(?=_|$)", "", comp.source_feature or "")
+            for tok in re.findall(r"(\d+)", name):
                 w = max(w, int(tok))
         return w
 

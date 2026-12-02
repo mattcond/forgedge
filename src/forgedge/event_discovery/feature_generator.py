@@ -163,6 +163,11 @@ _PATTERNS: list[tuple[str, str, str]] = [
 ]
 
 
+# Suffix of a re-aggregated higher-timeframe KPI column (#310): mirrors
+# ``kpi_builder.multi_timeframe`` (event_discovery does not import kpi_builder).
+_MTF_SUFFIX_RE = re.compile(r"^(?P<stem>.+)(?P<suffix>_SU[CR]\d+(?:m|H|D|W|MO))$")
+
+
 def parse_feature(col: str) -> Optional[ParsedFeature]:
     """Try to parse ``col`` against the known naming patterns.
 
@@ -386,7 +391,79 @@ class FeatureGenerator:
         # Arity 3 — Bollinger & rolling-range triples
         extended = self._generate_arity3(df, parsed, extended, meta)
 
+        # Higher-timeframe columns (``*_SUC<TF>`` / ``*_SUR<TF>``, #310): the
+        # same-timeframe families above, run within each timeframe only.
+        extended = self._generate_higher_timeframes(df, continuous, extended, meta)
+
         return extended, meta
+
+    # ------------------------------------------------------------------
+    # Higher-timeframe columns (#310)
+    # ------------------------------------------------------------------
+
+    def _generate_higher_timeframes(
+        self,
+        df: pd.DataFrame,
+        continuous: dict,
+        extended: pd.DataFrame,
+        meta: dict,
+    ) -> pd.DataFrame:
+        """Same-family derivations among the columns of one aggregated timeframe.
+
+        ``parse_feature`` does not know the ``_SU<mode><TF>`` suffix the KPI
+        Builder appends to re-aggregated indicators, so those columns never
+        enter the families above.  Here, per suffix, the suffix is stripped,
+        the *same-timeframe* generators run on the stems (EMA/SMA ratios and
+        diffnorms, MACD/Aroon pairs, price–volume return pairs, Bollinger and
+        rolling-range triples), and every derived column and its source
+        columns get the suffix back — ``ratio_close_ema09_ema96_SUC4H`` from
+        ``close_ema_09_SUC4H`` / ``close_ema_96_SUC4H``.  Columns of different
+        timeframes, or of a timeframe and the base, are never combined here:
+        cross-timeframe pairing is #311.  The base-only families (OHLC lag
+        cross, indicator vs lagged OHLC, candle geometry) are not run.
+        """
+        groups: dict = {}
+        for col in continuous:
+            m = _MTF_SUFFIX_RE.match(col)
+            if m is not None:
+                groups.setdefault(m.group("suffix"), []).append((m.group("stem"), col))
+        if not groups:
+            return extended
+        new_cols: dict = {}
+        for suffix in sorted(groups):
+            pairs = groups[suffix]
+            to_full = {stem: col for stem, col in pairs}
+            sub = df[[col for _, col in pairs]].rename(columns={col: stem for stem, col in pairs})
+            parsed = {stem: parse_feature(stem) for stem in sub.columns}
+            parsed = {c: pf for c, pf in parsed.items() if pf is not None}
+            if not parsed:
+                continue
+            sub_ext = sub.copy()
+            sub_meta: dict = {}
+            sub_ext = self._generate_arity2(sub, parsed, sub_ext, sub_meta)
+            sub_ext = self._generate_macd_pairs(sub, parsed, sub_ext, sub_meta)
+            sub_ext = self._generate_price_volume_pairs(sub, parsed, sub_ext, sub_meta)
+            sub_ext = self._generate_aroon_pairs(sub, parsed, sub_ext, sub_meta)
+            sub_ext = self._generate_arity3(sub, parsed, sub_ext, sub_meta)
+            for name, feat in sub_meta.items():
+                full = f"{name}{suffix}"
+                if full in extended.columns or full in new_cols:
+                    continue
+                series = sub_ext[name].rename(full)
+                new_cols[full] = series
+                meta[full] = DerivedFeature(
+                    col=full,
+                    series=series,
+                    is_scale_free=feat.is_scale_free,
+                    arity=feat.arity,
+                    operation=feat.operation,
+                    source_cols=[to_full.get(c, c) for c in feat.source_cols],
+                    params=dict(feat.params),
+                    transforms=feat.transforms,
+                )
+        if new_cols:
+            extended = pd.concat([extended, pd.DataFrame(new_cols, index=extended.index)], axis=1)
+        return extended
 
     # ------------------------------------------------------------------
     # Arity 2

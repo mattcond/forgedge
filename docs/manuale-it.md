@@ -1234,6 +1234,65 @@ Dieci formazioni nominate a una, due e tre barre (HAMMER, DOJI, SHOOTING_STAR, M
 
 **Verificato**, su 400 barre OHLCV sintetiche: `candle_pattern.value_counts()` → `None: 182, DOJI: 49, SHOOTING_STAR: 41, HAMMER: 35, MARUBOZU: 33, EVENING_STAR: 31, MORNING_STAR: 20, BEARISH_HARAMI: 4, BULLISH_ENGULFING: 3, BULLISH_HARAMI: 1, BEARISH_ENGULFING: 1` — circa il 54% delle barre non porta alcun pattern nominato, e i pattern a una barra (DOJI/SHOOTING_STAR/HAMMER/MARUBOZU) dominano il resto, come atteso da regole geometriche che non richiedono conferma cross-barra. Questa funzione è **esplicitamente fuori dalla pipeline raccomandata** (`build_features → candle_features → lag_features`): il docstring del modulo inquadra la geometria continua di `candle_features()` come l'input preferito per la scoperta di soglie asset-adattive propria di FORGE, e i pattern nominati come soglie fisse, scelte a mano, più adatte a testare un'ipotesi specifica (la tabella opt-in del §15 elenca già questo trade-off). I pattern multi-barra inoltre **richiedono** `order_on` (o un `DatetimeIndex`) — a differenza di `candle_features()`/`lag_features()`, che ricadono sull'assunzione che il frame sia già in ordine cronologico, `pattern_features()` solleva `KeyError` invece di indovinare silenziosamente l'ordine delle righe per una formazione multi-barra.
 
+#### Indicatori multi-timeframe (`multi_timeframe=`, #310)
+
+`build_features` può calcolare gli indicatori anche su timeframe **superiori**
+a quello delle candele, riaggregandole in autonomia, per eventi che combinano
+interazioni di prezzo su più timeframe. Il timeframe operativo (target,
+backtest, regime, M2/M3) resta quello della barra base.
+
+```python
+from forgedge.kpi_builder import MultiTimeframeConfig
+
+kpi = build_features(
+    candles, timestamp_col="open_time",
+    multi_timeframe=MultiTimeframeConfig(
+        base_timeframe="1H",                 # timeframe dichiarato delle candele
+        timeframes=["4H", "1D", "1W"],       # devono essere raggiungibili dalla base
+        mode="censored",                     # oppure "rolling"
+        min_bucket_completeness=0.80,
+    ),
+)
+# -> close_ema_09_SUC4H, close_rsi_14_SUC1D, ratio_close_ema09_ema96_SUC1W (M1), ...
+```
+
+- **Raggiungibilità** (tabella statica `REACHABLE_TIMEFRAMES`): per esempio
+  `"1H" → 2H, 4H, 6H, 12H, 1D, 1W, 1MO`. Qualunque altro valore, o una base
+  non in tabella, viene rifiutato con l'elenco dei valori validi. Il mese è
+  `1MO`; una `M` isolata viene rifiutata (`1MO` = mese, `1m` = minuto).
+- **Bucket** (UTC): ore e minuti sulla griglia allineata a mezzanotte, `1D` a
+  mezzanotte, `1W` dal lunedì, `1MO` mese di calendario. Open = primo open,
+  high = massimo, low = minimo, close = ultimo close, volume = somma. I bucket
+  incompleti vengono tenuti, con un `UserWarning` se sotto
+  `min_bucket_completeness` × il numero tipico di barre *osservato nei dati*
+  (i mercati con sessioni hanno meno barre al giorno di quelli 24/7).
+- **`censored`** (suffisso `_SUC<TF>`, default): sulla barra *t* si riporta
+  l'ultimo bucket già **chiuso** alla chiusura di *t* (incluso quello che
+  termina con *t*); il valore resta fermo fino alla chiusura del bucket
+  successivo.
+- **`rolling`** (suffisso `_SUR<TF>`): il bucket corrente è **parziale**
+  (dall'apertura del bucket alla barra *t*); l'indicatore è calcolato in modo
+  esatto sui bucket chiusi **più** quello parziale. Supportato per SMA, EMA,
+  RSI, Bollinger, rendimenti, volatilità, min/max mobili e max drawdown (gli
+  altri indicatori sono rifiutati in questa modalità). Sulla barra che chiude
+  un bucket le due modalità coincidono.
+- **Le finestre restano in barre del timeframe riaggregato** (EMA 20 su 12H =
+  20 barre da 12H = 10 giorni).
+- **Indicatori**: un set ridotto di default per timeframe
+  (`DEFAULT_MTF_INDICATORS`: EMA 9/25/96, RSI 14, Bollinger 20, rendimenti
+  1/3/12, volatilità 12 su `close`, ~15 colonne per timeframe); per cambiarlo
+  si passa `indicators=` (stesso formato di `config`). Regime, geometria della
+  candela e lag non vengono calcolati sui timeframe superiori.
+- **Event Discovery**: le colonne riaggregate si accoppiano **solo dentro il
+  proprio timeframe** (per esempio `ratio_close_ema09_ema96_SUC4H`); il pairing
+  tra un timeframe e la base (`X` contro `X_SU…`) è fuori scope (#311).
+- **Ricetta**: `minimal_kpi_recipe(candidate, multi_timeframe=cfg)` registra
+  timeframe base, timeframe richiesti, modalità, soglia di completezza,
+  indicatori e la **storia minima** necessaria (`min_history_days`, per esempio
+  un'EMA 200 su 1W ≈ 200 settimane); `recipe.rebuild(candles)` ricostruisce le
+  colonne.
+- Default `None`: la KPI Table resta invariata.
+
 #### L'altro pairing opt-in a livello di KPI: `indicator_lag_cross_lags`
 
 Non è una funzione di `kpi_builder`, ma una leva del Modulo 1 (`DiscoveryConfig`) che ha senso solo nel contesto di cosa `kpi_builder` ha prodotto: il feature generator di Event Discovery testa sempre le colonne indicatore price-scale (famiglie SMA/EMA/WMA/HMA) contro **colonne OHLC base shiftate nel tempo** — es. `close_sma_12[t] > low[t-3]` — ai lag `DiscoveryConfig.indicator_lag_cross_lags`, default `(1, 3)`. Questo pairing è attivo di default ed è indipendente da cosa abiliti nella config di `build_features()`; passa `indicator_lag_cross_lags=()` per disattivarlo del tutto.

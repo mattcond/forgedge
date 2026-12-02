@@ -35,8 +35,18 @@ from .candle_patterns import (
     is_evening_star,
 )
 from .config import DEFAULT_CONFIG, DEFAULT_CONFIG_PATH, load_kpi_config
+from .multi_timeframe import (
+    DEFAULT_MTF_INDICATORS,
+    REACHABLE_TIMEFRAMES,
+    MultiTimeframeConfig,
+    multi_timeframe_features,
+)
 
 __all__ = [
+    "MultiTimeframeConfig",
+    "multi_timeframe_features",
+    "REACHABLE_TIMEFRAMES",
+    "DEFAULT_MTF_INDICATORS",
     "build_features",
     "lag_features",
     "candle_features",
