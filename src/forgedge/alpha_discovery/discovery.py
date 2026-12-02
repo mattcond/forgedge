@@ -63,6 +63,7 @@ from ..event_discovery.models import EventCandidate, build_feature_series
 from . import stats
 from .market_structure import analyse_market_structure
 from .rotation_cache import RotationNullCache, SearchNullAccumulator, search_score
+from ..parallel import effective_workers, ordered_map, resolve_n_jobs
 from .models import (
     AlphaConfig,
     AlphaContract,
@@ -250,6 +251,10 @@ class AlphaDiscovery:
         A seeded accumulator (``SearchNullAccumulator.seeded()``) must cover
         only candidates this run also evaluates; otherwise it is marked
         ``valid=False``.
+    n_jobs : int
+        Worker processes for the per-candidate loop (``-1`` = every core).
+        Default ``1`` (sequential).  Results are identical for any value;
+        small pools (fewer than ~32 candidates per worker) stay sequential.
     """
 
     def __init__(
@@ -260,12 +265,14 @@ class AlphaDiscovery:
         time_budget: Optional["TimeBudget"] = None,
         rotation_cache: Optional[RotationNullCache] = None,
         search_null: Optional[SearchNullAccumulator] = None,
+        n_jobs: int = 1,
     ):
         self.config = resolve_config(config or AlphaConfig(), "alpha")
         self.event_candidates = list(event_candidates)
         self.time_budget = time_budget
         self.rotation_cache = rotation_cache
         self.search_null = search_null
+        self.n_jobs = resolve_n_jobs(n_jobs)
 
         self._frame = self._prepare_frame(kpi_table)
         self._contracts: Optional[List[AlphaContract]] = None
@@ -368,12 +375,94 @@ class AlphaDiscovery:
             cfg.thresholds.rho_momentum_threshold,
         )
         purge_by_h = {h: budget.purge_slice(h) for h in all_h}
-        seen_keys = set()
 
         # ── Per-candidate derivation + measurement ───────────────────────
-        base_idx = [all_h.index(h) for h in horizons]
+        # Each candidate is a deterministic function of itself and of the
+        # read-only context below, so the loop can be split across worker
+        # processes (``n_jobs``) with identical results, collected in order.
+        ctx = dict(
+            cfg=cfg, n=n, split=split, horizons=horizons, all_h=all_h,
+            extras=extras, base_idx=[all_h.index(h) for h in horizons],
+            valid_is=valid_is, L0=L0, cnt_t=cnt_t, sum_t=sum_t, close=close,
+            close_is_arr=close_is_arr, F=F, L=L, fwd=fwd, ic_window=ic_window,
+            regime_is=regime_is, oos_start=budget.oos_start,
+            derive_params=derive_params, purge_by_h=purge_by_h,
+        )
+        n_cands = len(self.event_candidates)
+        workers = effective_workers(self.n_jobs, n_cands, _MIN_CANDIDATES_PER_WORKER)
+        seen_keys: set = set()
         measured = []
-        for cand in self.event_candidates:
+        if workers <= 1:
+            local = dict(ic_cache=ic_cache, regime_ic_cache=regime_ic_cache,
+                         fwd_ext_cache=fwd_ext_cache)
+            measured = self._measure_range(0, n_cands, ctx, cache, acc, seen_keys, local)
+        else:
+            # Contiguous chunks, several per worker for load balance.
+            n_chunks = min(n_cands, workers * _CHUNKS_PER_WORKER)
+            edges = np.linspace(0, n_cands, n_chunks + 1).astype(int)
+            bounds = [(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+            for res in ordered_map(
+                _ad_worker_chunk, bounds, workers,
+                initializer=_ad_worker_init, initargs=(self, ctx, cache, acc),
+            ):
+                measured.extend(res["measured"])
+                seen_keys |= res["seen"]
+                if cache is not None:
+                    cache.absorb(res["cache_new"], res["hits"], res["misses"])
+                if acc is not None:
+                    acc.merge(res["best"], res["covered_new"], res["active_new"])
+        measured = [(self.event_candidates[m[0]],) + tuple(m[1:]) for m in measured]
+
+        if acc is not None and not acc.seed_keys <= seen_keys:
+            # The seed counts candidates this pass never evaluated: its max is
+            # not this pool's statistic.
+            logger.warning(
+                "AlphaDiscovery: search-null seed covers %d candidate(s) "
+                "absent from this pool; marking it invalid",
+                len(acc.seed_keys - seen_keys),
+            )
+            acc.valid = False
+
+        # ── Multiple-testing control across all candidates (Section 13) ──
+        p_values = [m[3].p_value for m in measured]
+        fdr_mask = stats.benjamini_hochberg(p_values, cfg.thresholds.fdr_q)
+
+        # ── Compile contracts ────────────────────────────────────────────
+        contracts: List[AlphaContract] = []
+        for idx, ((cand, derived, ic_res, ev_stats, regime_res, oos_res), fdr_ok) in (
+            enumerate(zip(measured, fdr_mask))
+        ):
+            score = self._score(ic_res, ev_stats, regime_res, derived, oos_res)
+            contract = self._build_contract(
+                idx, cand, derived, ic_res, ev_stats, regime_res, oos_res,
+                score, bool(fdr_ok),
+            )
+            contracts.append(contract)
+
+        self._contracts = contracts
+        return contracts
+
+    def _measure_range(self, lo, hi, ctx, cache, acc, seen_keys, local):
+        """Derive and measure candidates ``lo..hi-1`` (the body of :meth:`run`).
+
+        Mutates ``cache`` / ``acc`` / ``seen_keys`` and the per-process
+        measurement caches in ``local``.  Returns ``(index, derived, ic,
+        event_stats, regime, oos)`` tuples in candidate order.  Run as-is in
+        this process (sequential) or in a worker on its own copies (parallel).
+        """
+        cfg = ctx["cfg"]; n = ctx["n"]; split = ctx["split"]
+        horizons = ctx["horizons"]; all_h = ctx["all_h"]; extras = ctx["extras"]
+        base_idx = ctx["base_idx"]; valid_is = ctx["valid_is"]; L0 = ctx["L0"]
+        cnt_t = ctx["cnt_t"]; sum_t = ctx["sum_t"]; close = ctx["close"]
+        close_is_arr = ctx["close_is_arr"]; F = ctx["F"]; L = ctx["L"]
+        fwd = ctx["fwd"]; ic_window = ctx["ic_window"]; regime_is = ctx["regime_is"]
+        derive_params = ctx["derive_params"]; purge_by_h = ctx["purge_by_h"]
+        ic_cache = local["ic_cache"]; regime_ic_cache = local["regime_ic_cache"]
+        fwd_ext_cache = local["fwd_ext_cache"]
+        oos_start = ctx["oos_start"]
+        out = []
+        for i in range(lo, hi):
+            cand = self.event_candidates[i]
             event = self._event_series(cand)
             active = event.fillna(0).astype(bool).to_numpy()
             comp0 = cand.components[0]
@@ -470,38 +559,11 @@ class AlphaDiscovery:
                 regime_is, comp0.source_feature, h_star,
             )
             oos_res = self._validate_oos(
-                active, L[:, j_star], target_binary, derived, budget.oos_start, n
+                active, L[:, j_star], target_binary, derived, oos_start, n
             )
-            measured.append((cand, derived, ic_res, ev_stats, regime_res, oos_res))
+            out.append((i, derived, ic_res, ev_stats, regime_res, oos_res))
 
-        if acc is not None and not acc.seed_keys <= seen_keys:
-            # The seed counts candidates this pass never evaluated: its max is
-            # not this pool's statistic.
-            logger.warning(
-                "AlphaDiscovery: search-null seed covers %d candidate(s) "
-                "absent from this pool; marking it invalid",
-                len(acc.seed_keys - seen_keys),
-            )
-            acc.valid = False
-
-        # ── Multiple-testing control across all candidates (Section 13) ──
-        p_values = [m[3].p_value for m in measured]
-        fdr_mask = stats.benjamini_hochberg(p_values, cfg.thresholds.fdr_q)
-
-        # ── Compile contracts ────────────────────────────────────────────
-        contracts: List[AlphaContract] = []
-        for idx, ((cand, derived, ic_res, ev_stats, regime_res, oos_res), fdr_ok) in (
-            enumerate(zip(measured, fdr_mask))
-        ):
-            score = self._score(ic_res, ev_stats, regime_res, derived, oos_res)
-            contract = self._build_contract(
-                idx, cand, derived, ic_res, ev_stats, regime_res, oos_res,
-                score, bool(fdr_ok),
-            )
-            contracts.append(contract)
-
-        self._contracts = contracts
-        return contracts
+        return out
 
     def promoted_contracts(
         self, min_lift: Optional[float] = None
@@ -1956,3 +2018,48 @@ def _grade(score: float) -> str:
     if score >= 0.25:
         return "C"
     return "D"
+
+
+# ---------------------------------------------------------------------------
+# Parallel per-candidate loop (worker side)
+# ---------------------------------------------------------------------------
+
+_MIN_CANDIDATES_PER_WORKER = 32
+_CHUNKS_PER_WORKER = 4
+_AD_WORKER: Optional[dict] = None
+
+
+def _ad_worker_init(ad, ctx, cache, acc) -> None:
+    """Pool initializer: the session data, once per worker (inherited under
+    ``fork``, pickled once under ``spawn``)."""
+    global _AD_WORKER
+    _AD_WORKER = dict(
+        ad=ad, ctx=ctx, cache=cache, acc=acc,
+        local=dict(ic_cache={}, regime_ic_cache={}, fwd_ext_cache={}),
+    )
+
+
+def _ad_worker_chunk(bounds):
+    """Evaluate one contiguous chunk and return it with its cache / search-
+    null deltas, for the parent to merge in order."""
+    w = _AD_WORKER
+    ad, cache, acc = w["ad"], w["cache"], w["acc"]
+    lo, hi = bounds
+    cache_before = cache.keys() if cache is not None else None
+    hits0 = cache.hits if cache is not None else 0
+    misses0 = cache.misses if cache is not None else 0
+    cov_before = set(acc.covered) if acc is not None else None
+    act_before = set(acc.active_keys) if acc is not None else None
+    seen: set = set()
+    measured = ad._measure_range(lo, hi, w["ctx"], cache, acc, seen, w["local"])
+    res = dict(measured=measured, seen=seen, cache_new={}, hits=0, misses=0,
+               best=None, covered_new=set(), active_new=set())
+    if cache is not None:
+        res["cache_new"] = cache.entries_since(cache_before)
+        res["hits"] = cache.hits - hits0
+        res["misses"] = cache.misses - misses0
+    if acc is not None:
+        res["best"] = None if acc.best is None else acc.best.copy()
+        res["covered_new"] = acc.covered - cov_before
+        res["active_new"] = acc.active_keys - act_before
+    return res

@@ -87,6 +87,7 @@ from .rule_discovery.models import RuleDiscoveryConfig, RuleDiscoveryResponse
 from .rule_registry.models import RegistryConfig, RuleSubmission
 from .rule_registry.registry import RuleRegistry
 from .timebudget import TimeBudget
+from .parallel import effective_workers, ordered_map, resolve_n_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -448,6 +449,32 @@ def lookup_by_id(
     return [filtered]
 
 
+# ── Parallel Rule Discovery (worker side) ─────────────────────────────────
+_MIN_CONTRACTS_PER_WORKER = 4
+_RD_WORKER: Optional[dict] = None
+
+
+def _rd_worker_init(frame, config, budget) -> None:
+    """Pool initializer: the session's frame / config / budget, once per
+    worker (inherited under ``fork``, pickled once under ``spawn``)."""
+    global _RD_WORKER
+    _RD_WORKER = dict(frame=frame, config=config, budget=budget)
+
+
+def _rd_worker_run(pair):
+    contract, cand = pair
+    w = _RD_WORKER
+    return RuleDiscovery(
+        w["frame"], contract, cand, config=w["config"], time_budget=w["budget"],
+    ).run()
+
+
+def _rd_chunksize(n_items: int, n_workers: int) -> int:
+    # Small chunks keep the load balanced (contract cost varies a lot) and the
+    # progress bar moving; the per-task payload is one contract + candidate.
+    return 1 if n_workers <= 1 else max(1, min(8, n_items // (n_workers * 8)))
+
+
 def forge(
     kpi_table: pd.DataFrame,
     *,
@@ -472,6 +499,7 @@ def forge(
     strict: bool = True,
     rule_discovery_grades: Optional[Iterable[str]] = None,
     progress: bool = True,
+    n_jobs: int = 2,
 ) -> ForgeResult:
     """Run the full FORGE rule-extraction pipeline end to end.
 
@@ -661,6 +689,15 @@ def forge(
         ``stderr`` output (e.g. in batch / CI contexts).
         The progress bar uses ``tqdm`` when installed, else a built-in textual
         fallback.
+    n_jobs : int, default 2
+        Worker processes for Alpha Discovery's per-candidate loop (both
+        composition passes) and Rule Discovery's per-contract backtests;
+        ``-1`` uses every core, ``1`` runs sequentially.  Results are
+        identical for any value (items are independent and collected in
+        order).  Workers start with ``fork`` on Linux and ``spawn`` elsewhere;
+        each holds its own copy-on-write view of the session data, so peak
+        memory grows with ``n_jobs``.  Inside a daemonic process (e.g. a
+        worker of the caller's own pool) everything stays sequential.
 
     Returns
     -------
@@ -673,6 +710,7 @@ def forge(
             "manual_events and event_discovery_config are mutually exclusive. "
             "Pass one or the other, not both."
         )
+    n_jobs_eff = resolve_n_jobs(n_jobs)  # validate up front, before M1
     if two_pass_composition and manual_events is None:
         # M1 must stay 1D-only under two-pass composition (issue #254) —
         # composition happens in the grade-guided stage instead. Checked
@@ -871,7 +909,7 @@ def forge(
         ad = AlphaDiscovery(
             alpha_frame, alpha_candidates, cfg, time_budget=time_budget,
             rotation_cache=RotationNullCache() if _M2_ROTATION_CACHE else None,
-            search_null=search_acc,
+            search_null=search_acc, n_jobs=n_jobs_eff,
         )
         contracts = ad.run()
         promoted = ad.promoted_contracts()
@@ -901,7 +939,7 @@ def forge(
         )
         ad_pass1 = AlphaDiscovery(
             alpha_frame, alpha_candidates, cfg, time_budget=time_budget,
-            rotation_cache=rot_cache, search_null=acc_pass1,
+            rotation_cache=rot_cache, search_null=acc_pass1, n_jobs=n_jobs_eff,
         )
         contracts_pass1 = ad_pass1.run()
         grading_candidates = alpha_candidates
@@ -932,7 +970,7 @@ def forge(
         hits_before = rot_cache.hits if rot_cache is not None else 0
         ad = AlphaDiscovery(
             alpha_frame, pass2_candidates, cfg, time_budget=time_budget,
-            rotation_cache=rot_cache, search_null=search_acc,
+            rotation_cache=rot_cache, search_null=search_acc, n_jobs=n_jobs_eff,
         )
         contracts = ad.run()
         promoted = ad.promoted_contracts()
@@ -1027,18 +1065,23 @@ def forge(
         report.stage(f"M3 Rule Discovery — backtesting {len(to_backtest)} contract(s)…")
     elif not run_rule_discovery:
         report.stage("M3 Rule Discovery — skipped")
-    for contract in report.track(
-        to_backtest if run_rule_discovery else [],
-        desc="M3 Rule Discovery",
-        total=len(to_backtest) if run_rule_discovery else 0,
-    ):
-        cand = by_id.get(contract.event_candidate_id)
-        if cand is None:
-            continue
-        rd = RuleDiscovery(alpha_frame, contract, cand,
-                           config=rule_discovery_config,
-                           time_budget=effective_budget)
-        response = rd.run()
+    # Contracts are independent: backtest them across `n_jobs` workers,
+    # collecting responses in contract order (identical to sequential).
+    m3_pairs = [
+        (c, by_id[c.event_candidate_id])
+        for c in (to_backtest if run_rule_discovery else [])
+        if c.event_candidate_id in by_id
+    ]
+    m3_workers = effective_workers(n_jobs_eff, len(m3_pairs), _MIN_CONTRACTS_PER_WORKER)
+    responses = ordered_map(
+        _rd_worker_run, m3_pairs, m3_workers,
+        initializer=_rd_worker_init,
+        initargs=(alpha_frame, rule_discovery_config, effective_budget),
+        chunksize=_rd_chunksize(len(m3_pairs), m3_workers),
+    )
+    for (contract, _), response in zip(m3_pairs, report.track(
+        responses, desc="M3 Rule Discovery", total=len(m3_pairs),
+    )):
         rule_responses.append((contract, response))
         if not ledger.m3_grid_cells and response.grid_results:
             ledger.m3_grid_cells = len(response.grid_results)

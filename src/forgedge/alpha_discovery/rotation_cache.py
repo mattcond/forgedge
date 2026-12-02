@@ -87,6 +87,8 @@ class SearchNullAccumulator:
         self.axis: Optional[Tuple[int, int, int]] = None
         self.valid: bool = True
         self._seed_keys: Set[Hashable] = set()
+        # Covered keys that counted towards ``n_used`` (active in-sample).
+        self.active_keys: Set[Hashable] = set()
 
     def add(self, key: Optional[Hashable], score: np.ndarray, active_any: bool) -> None:
         """Fold one candidate's per-shift score into the running max."""
@@ -98,6 +100,8 @@ class SearchNullAccumulator:
             # FastRotationNull skips events with no IS activation; their score
             # is all ``-inf`` anyway, but they must not count as "used".
             return
+        if key is not None:
+            self.active_keys.add(key)
         if self.best is None:
             self.best = np.full(score.shape[0], -np.inf)
         if score.shape[0] != self.best.shape[0]:
@@ -119,7 +123,35 @@ class SearchNullAccumulator:
         acc.axis = self.axis
         acc.valid = self.valid
         acc._seed_keys = set(self.covered)
+        acc.active_keys = set(self.active_keys)
         return acc
+
+    def merge(
+        self,
+        best: Optional[np.ndarray],
+        covered_new: Set[Hashable],
+        active_new: Set[Hashable],
+    ) -> None:
+        """Fold a worker's contribution (parallel Alpha Discovery).
+
+        ``best`` is the worker's running max (which already includes this
+        accumulator's state when the worker started), ``covered_new`` /
+        ``active_new`` the keys it added.  ``max`` is order-independent and a
+        key is counted once however many workers saw it, so the result is
+        identical to the sequential run.
+        """
+        if best is not None:
+            if self.best is None:
+                self.best = best.copy()
+            else:
+                np.fmax(self.best, best, out=self.best)
+        for k in covered_new:
+            if k in self.covered:
+                continue
+            self.covered.add(k)
+            if k in active_new:
+                self.active_keys.add(k)
+                self.n_used += 1
 
     def reset(self) -> None:
         """Drop every contribution (seed on an incompatible axis)."""
@@ -127,6 +159,7 @@ class SearchNullAccumulator:
         self.covered = set()
         self.n_used = 0
         self._seed_keys = set()
+        self.active_keys = set()
 
     @property
     def seed_keys(self) -> Set[Hashable]:
@@ -195,3 +228,18 @@ class RotationNullCache:
     def put(self, key: bytes, derived: DerivedTarget) -> None:
         self.misses += 1
         self._store[key] = replace(derived)
+
+    # -- parallel Alpha Discovery: worker deltas -------------------------
+    def keys(self) -> Set[bytes]:
+        return set(self._store)
+
+    def entries_since(self, before: Set[bytes]) -> Dict[bytes, DerivedTarget]:
+        """Entries added after the ``before`` key snapshot (a worker's delta)."""
+        return {k: v for k, v in self._store.items() if k not in before}
+
+    def absorb(self, entries: Dict[bytes, DerivedTarget], hits: int, misses: int) -> None:
+        """Merge a worker's new entries and counters."""
+        for k, v in entries.items():
+            self._store.setdefault(k, v)
+        self.hits += int(hits)
+        self.misses += int(misses)

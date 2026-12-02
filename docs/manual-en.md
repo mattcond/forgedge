@@ -494,8 +494,11 @@ forge(
     only_validated_events: bool = False,
     rule_discovery_grades: Iterable[str] | None = None,
     progress: bool = True,
+    n_jobs: int = 2,
 ) -> ForgeResult
 ```
+
+`n_jobs` (default `2`, `-1` = every core, `1` = sequential) spreads Alpha Discovery's per-candidate loop and Rule Discovery's per-contract backtests over worker processes — `fork` on Linux, `spawn` elsewhere, BLAS pinned to one thread per worker. Results are identical for any value; peak memory grows with the number of workers. Measured on 4 cores: ADA 1D full pipeline 31.8 s → 22.3 s (2) → 15.6 s (4); see `examples/benchmark_parallel.py`.
 
 `manual_events` and `event_discovery_config` are mutually exclusive — passing both raises `ValueError`. `ticker` falls back to `alpha_config.asset`, then to `asset`, when not given explicitly.
 
