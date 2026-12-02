@@ -144,6 +144,18 @@ def _pick_wf_params(splits, policy: str) -> BacktestParams:
     return splits[-1].params
 
 
+def _copy_on_write_active() -> bool:
+    """Whether pandas Copy-on-Write is in effect (always from pandas 3.0)."""
+    if int(pd.__version__.split(".")[0]) >= 3:
+        return True
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return getattr(pd.options.mode, "copy_on_write", False) is True
+
+
+_COPY_ON_WRITE = _copy_on_write_active()
+
+
 class RuleDiscovery:
     """FORGE Rule Discovery module (Modulo 3).
 
@@ -1239,11 +1251,19 @@ class RuleDiscovery:
         populated: feature reconstruction aligns on the index, the backtest reads
         the column.
         """
-        df = kpi_table.copy()
+        # Rule Discovery only *adds* columns to its frame (the signal, and the
+        # timestamp column when missing), never edits existing ones.  Under
+        # pandas Copy-on-Write a shallow copy is therefore an independent
+        # frame at no cost; without CoW the deep copy stays.  On the
+        # post-Event-Discovery table (hundreds of derived columns) the deep
+        # copy + re-sort/consolidation was ~half of M3's time, once per
+        # contract.
+        df = kpi_table.copy(deep=not _COPY_ON_WRITE)
         ts_col = self.config.timestamp_col
 
         if isinstance(df.index, pd.DatetimeIndex):
-            df = df.sort_index()
+            if not df.index.is_monotonic_increasing:
+                df = df.sort_index()
             if ts_col not in df.columns:
                 df[ts_col] = df.index
             return df
@@ -1264,4 +1284,4 @@ class RuleDiscovery:
 
         df.index = pd.DatetimeIndex(parsed.to_numpy(), name=ts_col)
         df[ts_col] = df.index
-        return df.sort_index()
+        return df if df.index.is_monotonic_increasing else df.sort_index()

@@ -109,7 +109,7 @@ def _month_ordinals(dt: np.ndarray) -> np.ndarray:
 class _PreparedCandles:
     """Immutable per-bar numpy arrays extracted once from a candle table."""
 
-    __slots__ = ("n", "dt", "low", "high", "open", "close", "signal", "_frame", "_cache")
+    __slots__ = ("n", "dt", "low", "high", "open", "close", "signal", "_frame", "_cache", "_memo")
 
     def __init__(self, candle: pd.DataFrame, signal_col: str, timestamp_col: str):
         # A caller may forward an unresolved config field (see forgedge.unset):
@@ -129,6 +129,11 @@ class _PreparedCandles:
             "low": self.low, "high": self.high,
             "open": self.open, "close": self.close,
         }
+        # Parameter-independent intermediates of `run_backtest`, memoised
+        # across grid cells and walk-forward folds (they depend only on the
+        # signal, the entry window and the entry mechanics).  Values are
+        # read-only arrays; see `_window`, `_fills`, `_episode_labels`.
+        self._memo: dict = {}
 
     def has_column(self, name: str) -> bool:
         return name in self._cache or name in self._frame.columns
@@ -213,7 +218,6 @@ def run_backtest(
     close = prep.close
     target_arr = prep.column(params.target_col)
     hit_arr = prep.column(params.target_hit_col)
-    signal = prep.signal
 
     if params.buy_type == "limit":
         if not prep.has_column(params.buy_price_anchor):
@@ -225,44 +229,26 @@ def run_backtest(
         anchor = close
 
     # ── entry bars (HIT) restricted to the entry window ──────────────────
-    ts_from = pd.Timestamp(timerange_from) if timerange_from else None
-    ts_to = pd.Timestamp(timerange_to) if timerange_to else None
+    win = _window(prep, timerange_from, timerange_to)
 
-    active = signal.astype(bool)
-    # An entry "opens" on the *next* bar (we act on the bar after the signal).
-    entry_rn = np.where(active)[0]
-    entry_rn = entry_rn[entry_rn + 1 < n]  # need a next bar to act on
-    open_rn = entry_rn + 1
-    open_dt = dt[open_rn]
-
-    in_window = np.ones(len(open_rn), dtype=bool)
-    if ts_from is not None:
-        in_window &= open_dt >= np.datetime64(ts_from)
-    if ts_to is not None:
-        in_window &= open_dt < np.datetime64(ts_to)
-
-    signal_rn = entry_rn[in_window]
+    # Signal rows opened inside the entry window, and the window's months:
+    # functions of the signal and the window only — memoised on `prep`.
+    signal_rn = win.signal_rn
     total_signals = int(signal_rn.size)
 
-    months = _month_index(ts_from, ts_to, dt)
+    months = win.months
     n_months = max(len(months), 1)
 
     if total_signals == 0:
         empty = _empty_summary(n_months)
         return (empty, _empty_trades()) if return_trades else empty
 
-    # ── entry (buy/short) price ──────────────────────────────────────────
+    # ── entry price + fill scan ──────────────────────────────────────────
     # Long: limit below the anchor (discount); short: above it (premium).
-    offset = (1.0 + params.buy_drop_pct) if is_short else (1.0 - params.buy_drop_pct)
-    if params.buy_type == "limit":
-        buy_price = anchor[signal_rn] * offset
-    else:  # market: fill at the next bar's open
-        buy_price = open_[np.minimum(signal_rn + 1, n - 1)]
-
-    # ── fill scan ────────────────────────────────────────────────────────
-    # Long limit fills when low ≤ entry; short limit fills when high ≥ entry.
-    fill_probe = high if is_short else low
-    fill_rn = _scan_fill(signal_rn, buy_price, fill_probe, n, params, is_short=is_short)
+    # Market: fill at the next bar's open.  Long limit fills when low ≤ entry;
+    # short limit fills when high ≥ entry.  Independent of the exit axes
+    # (sell_pct, target_h), so memoised per entry mechanics.
+    buy_price, fill_rn = _fills(prep, win, params, is_short, anchor, open_, high, low, n)
 
     valid_fill = fill_rn >= 0
     target_rn = np.where(valid_fill, fill_rn + params.target_h, -1)
@@ -298,7 +284,7 @@ def run_backtest(
     # different question.
     open_rn, close_rn = fill_rn[valid], exit_rn[valid]
     conc = concurrency(open_rn, close_rn, n_bars=n)
-    ep_ids = episode_ids(active, _EPISODE_GAP)
+    ep_ids = _episode_labels(prep)
     trade_episodes = ep_ids[signal_rn[valid]]
     n_episodes = int(np.unique(trade_episodes).size) if trade_episodes.size else 0
 
@@ -332,6 +318,79 @@ def run_backtest(
 # ---------------------------------------------------------------------------
 # Fill / exit scans
 # ---------------------------------------------------------------------------
+
+class _Window:
+    """Entry-window intermediates of `run_backtest` (see `_window`)."""
+
+    __slots__ = ("key", "ts_from", "ts_to", "signal_rn", "months")
+
+
+def _readonly(a: np.ndarray) -> np.ndarray:
+    a.flags.writeable = False
+    return a
+
+
+def _window(prep: "_PreparedCandles", timerange_from, timerange_to) -> _Window:
+    """Signal rows opened in ``[from, to)`` and the months it spans, memoised.
+
+    An entry opens on the bar after the signal, so a signal needs a next bar;
+    the window filters on that opening bar's timestamp.
+    """
+    key = ("win", timerange_from, timerange_to)
+    w = prep._memo.get(key)
+    if w is not None:
+        return w
+    n, dt = prep.n, prep.dt
+    ts_from = pd.Timestamp(timerange_from) if timerange_from else None
+    ts_to = pd.Timestamp(timerange_to) if timerange_to else None
+    entry_rn = np.where(prep.signal.astype(bool))[0]
+    entry_rn = entry_rn[entry_rn + 1 < n]
+    open_dt = dt[entry_rn + 1]
+    in_window = np.ones(len(entry_rn), dtype=bool)
+    if ts_from is not None:
+        in_window &= open_dt >= np.datetime64(ts_from)
+    if ts_to is not None:
+        in_window &= open_dt < np.datetime64(ts_to)
+    w = _Window()
+    w.key = key
+    w.ts_from, w.ts_to = ts_from, ts_to
+    w.signal_rn = _readonly(entry_rn[in_window])
+    w.months = _readonly(_month_index(ts_from, ts_to, dt))
+    prep._memo[key] = w
+    return w
+
+
+def _fills(prep, win: _Window, params: BacktestParams, is_short: bool,
+           anchor, open_, high, low, n):
+    """Entry price and fill row per signal, memoised per entry mechanics."""
+    limit = params.buy_type == "limit"
+    key = ("fill", win.key, params.buy_type, is_short, params.buy_drop_pct,
+           params.buy_price_anchor if limit else None,
+           params.buy_delay_bar if limit else None)
+    hit = prep._memo.get(key)
+    if hit is not None:
+        return hit
+    signal_rn = win.signal_rn
+    offset = (1.0 + params.buy_drop_pct) if is_short else (1.0 - params.buy_drop_pct)
+    if limit:
+        buy_price = anchor[signal_rn] * offset
+    else:
+        buy_price = open_[np.minimum(signal_rn + 1, n - 1)]
+    fill_probe = high if is_short else low
+    fill_rn = _scan_fill(signal_rn, buy_price, fill_probe, n, params, is_short=is_short)
+    out = (_readonly(buy_price), _readonly(fill_rn))
+    prep._memo[key] = out
+    return out
+
+
+def _episode_labels(prep) -> np.ndarray:
+    """Episode label per bar of the (whole) signal, memoised."""
+    lab = prep._memo.get("episodes")
+    if lab is None:
+        lab = _readonly(episode_ids(prep.signal.astype(bool), _EPISODE_GAP))
+        prep._memo["episodes"] = lab
+    return lab
+
 
 def _scan_fill(
     signal_rn: np.ndarray,
@@ -400,22 +459,35 @@ def _scan_exit(
     if not params.early_stopping:
         return exit_price, exit_rn, target_hit
 
-    for i in idx:
-        frn = int(fill_rn[i])
-        trn = int(target_rn[i])
-        sp = sell_price[i]
-        lo = frn + 1
-        hi = trn + 1  # exclusive
-        if lo >= hi:
+    # Every valid trade's take-profit window is the `target_h` bars after its
+    # fill (`target_rn = fill_rn + target_h < n`), so all windows have the
+    # same length and can be scanned as one (trades × target_h) matrix —
+    # the first bar touching the take-profit, as the former per-trade loop
+    # found it.  Chunked over trades to bound the matrix size.
+    h = int(params.target_h)
+    if h <= 0 or idx.size == 0:
+        return exit_price, exit_rn, target_hit
+    steps = np.arange(1, h + 1, dtype=np.int64)
+    per_chunk = max(1, _EXIT_SCAN_CELLS // h)
+    for c0 in range(0, idx.size, per_chunk):
+        sel = idx[c0:c0 + per_chunk]
+        frn = fill_rn[sel].astype(np.int64)
+        sp = sell_price[sel]
+        window = hit_arr[frn[:, None] + steps[None, :]]
+        mask = (window <= sp[:, None]) if is_short else (window >= sp[:, None])
+        touched = mask.any(axis=1)
+        if not touched.any():
             continue
-        window = hit_arr[lo:hi]
-        mask = (window <= sp) if is_short else (window >= sp)
-        if mask.any():
-            hit_rn = lo + int(np.argmax(mask))
-            exit_price[i] = sp
-            exit_rn[i] = hit_rn
-            target_hit[i] = True
+        first = mask.argmax(axis=1)
+        rows = sel[touched]
+        exit_price[rows] = sp[touched]
+        exit_rn[rows] = frn[touched] + 1 + first[touched]
+        target_hit[rows] = True
     return exit_price, exit_rn, target_hit
+
+
+# Upper bound on the (trades × target_h) cells scanned at once by `_scan_exit`.
+_EXIT_SCAN_CELLS = 4_000_000
 
 
 # ---------------------------------------------------------------------------
