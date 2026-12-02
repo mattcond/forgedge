@@ -70,6 +70,13 @@ import numpy as np
 import pandas as pd
 
 from ..episodes import episode_starts
+from .bitpack import (
+    PackedMonthCounter,
+    episode_starts_packed,
+    pack_rows,
+    row_counts,
+    unpack_row,
+)
 from .consistency_gate import ConsistencyGate, _build_month_index, _eff_max_dispersion, _gate_pass
 from .models import EventCandidate, EventComponent, GateResult, RawEvent
 
@@ -124,6 +131,10 @@ _MAX_TRIPLES = 500
 # non-deterministic source, so the same KPI table + config always produces
 # the same composed events. See `_shuffle_order` for why this matters.
 _PAIR_ORDER_SHUFFLE_SEED = 20260828
+
+# Bit-packed chunk evaluation (see bitpack.py).  Identical results either
+# way; the switch exists so the regression tests can run the dense path.
+_USE_PACKED = True
 
 
 def _shuffle_order(n: int, rng: np.random.Generator) -> np.ndarray:
@@ -193,6 +204,11 @@ def _stratified_pair_order(
         Reordered (and possibly shortened) ``(ii, jj)``, ready to feed the
         same chunked pair-evaluation loop ``compose()`` already runs.
     """
+    batch = getattr(stratify_fn, "batch_codes", None)
+    if batch is not None:
+        return _stratified_pair_order_codes(
+            np.asarray(batch(pool, ii_all, jj_all), dtype=np.int64), ii_all, jj_all, rng,
+        )
     strata: dict[str, list[int]] = defaultdict(list)
     for pos in range(len(ii_all)):
         i, j = int(ii_all[pos]), int(jj_all[pos])
@@ -208,6 +224,44 @@ def _stratified_pair_order(
         pos for group in zip_longest(*strata.values()) for pos in group if pos is not None
     ]
     order = np.array(interleaved, dtype=int)
+    return ii_all[order], jj_all[order]
+
+
+def _stratified_pair_order_codes(
+    codes: np.ndarray,
+    ii_all: np.ndarray,
+    jj_all: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized :func:`_stratified_pair_order` from per-pair stratum codes.
+
+    ``codes[pos]`` identifies pair ``pos``'s stratum (equal codes ⇔ equal
+    keys; ``-1`` ⇔ ``None``, dropped).  Reproduces the dict-based version
+    exactly: strata in order of first appearance, positions ascending within
+    a stratum, each stratum shuffled by ``_shuffle_order`` with the shared
+    ``rng`` in that same order (so the generator advances identically), then
+    round-robin interleaved — i.e. ordered by (rank within stratum, stratum).
+    Used when the ``stratify_fn`` exposes ``batch_codes(pool, ii, jj)``,
+    replacing one Python call per valid pair (millions on a large pool).
+    """
+    pos = np.flatnonzero(codes >= 0)
+    if pos.size == 0:
+        empty = np.array([], dtype=int)
+        return ii_all[empty], jj_all[empty]
+    _, first, inv = np.unique(codes[pos], return_index=True, return_inverse=True)
+    insertion = np.empty(first.size, dtype=np.int64)
+    insertion[np.argsort(first, kind="stable")] = np.arange(first.size)
+    stratum = insertion[inv.ravel()]                 # insertion-order stratum id
+    grouped = pos[np.argsort(stratum, kind="stable")]  # by stratum, pos ascending
+    sizes = np.bincount(stratum, minlength=first.size)
+    bounds = np.concatenate(([0], np.cumsum(sizes)))
+    for g in range(first.size):
+        lo, hi = bounds[g], bounds[g + 1]
+        if hi - lo > 1:
+            grouped[lo:hi] = grouped[lo:hi][_shuffle_order(hi - lo, rng)]
+    rank = np.arange(grouped.size) - np.repeat(bounds[:-1], sizes)
+    strat_sorted = np.repeat(np.arange(first.size), sizes)
+    order = grouped[np.lexsort((strat_sorted, rank))]
     return ii_all[order], jj_all[order]
 
 
@@ -468,6 +522,7 @@ class ANDComposer:
         effective_max_triples = _MAX_TRIPLES if max_triples is None else max_triples
 
         one_hot = _build_one_hot_f32(month_index, n_total_months)
+        month_counts = _MonthCounter(month_index, n_total_months, one_hot)
         bool_matrix = np.stack(
             [ev.series.fillna(0).values.astype(np.uint8) for ev in pool]
         )  # (n_pool, n_rows)
@@ -476,6 +531,19 @@ class ANDComposer:
         # intersection count), but this reduction itself is O(n_pool x n_rows)
         # so it's cheap regardless of whether the filter is active.
         row_sums = bool_matrix.sum(axis=1).astype(np.float64)
+        n_rows = bool_matrix.shape[1]
+        # Bit-packed evaluation (64 bars per word) whenever it applies:
+        # chronological month blocks and an episode look-back under 64 bars.
+        # Same exact integer statistics as the dense path, ~8x less memory
+        # traffic per chunk (see bitpack.py).
+        packed = None
+        packed_months = None
+        if (_USE_PACKED and month_counts.blocks is not None
+                and max(int(p.episode_gap), 0) + 1 < 64):
+            packed = pack_rows(bool_matrix)
+            packed_months = PackedMonthCounter(
+                month_counts.blocks[0], month_counts.blocks[1], n_rows, n_total_months,
+            )
         # Bounded against n_rows so a full chunk's worst-case episode-mode
         # computation can't OOM regardless of dataset length (#228).
         chunk_size = _pair_chunk_size(bool_matrix.shape[1])
@@ -511,8 +579,12 @@ class ANDComposer:
             jj = jj_all[chunk_start:chunk_end]
 
             # Pass 1: cheap uint8 AND + activation count
-            and_chunk = bool_matrix[ii] & bool_matrix[jj]      # (K, n_rows)
-            n_act = and_chunk.sum(axis=1).astype(np.int32)     # (K,)
+            if packed is not None:
+                and_chunk = packed[ii] & packed[jj]            # (K, n_words)
+                n_act = row_counts(and_chunk).astype(np.int32)
+            else:
+                and_chunk = bool_matrix[ii] & bool_matrix[jj]  # (K, n_rows)
+                n_act = and_chunk.sum(axis=1).astype(np.int32)     # (K,)
             vol_ok = n_act >= min_act_floor
 
             if max_constituent_jaccard is not None:
@@ -530,7 +602,10 @@ class ANDComposer:
             if len(sub_idx) == 0:
                 continue
 
-            counts_sub = and_chunk[sub_idx].astype(np.float64) @ one_hot  # (S, n_months)
+            and_sub = and_chunk[sub_idx]
+            counts_sub = (
+                packed_months(and_sub) if packed is not None else month_counts(and_sub)
+            )  # (S, n_months)
             n_act_sub = n_act[sub_idx].astype(np.float64)
             n_active_sub = (counts_sub > 0).sum(axis=1)  # diagnostic only
             max_conc_sub = counts_sub.max(axis=1) / n_act_sub  # diagnostic only
@@ -543,9 +618,15 @@ class ANDComposer:
             # Episode-level stats — the "episode"-mode gating quantities
             # (#226): same episode_starts() bridging ConsistencyGate uses for
             # single events, batched across this sub-chunk.
-            n_episodes_sub, episode_tpm_sub, episode_id_sub = _episode_stats(
-                and_chunk[sub_idx].astype(bool), p.episode_gap, n_total_months, one_hot
-            )
+            if packed is not None:
+                n_episodes_sub, episode_tpm_sub, episode_id_sub = _episode_stats_packed(
+                    and_sub, p.episode_gap, n_total_months, packed_months,
+                )
+            else:
+                n_episodes_sub, episode_tpm_sub, episode_id_sub = _episode_stats(
+                    and_sub.astype(bool), p.episode_gap, n_total_months, one_hot,
+                    month_counts,
+                )
 
             if _gate is not None:
                 gate_pass = _gate_pass(
@@ -575,9 +656,9 @@ class ANDComposer:
                     n_episodes=int(n_episodes_sub[k]),
                     episode_index_of_dispersion=float(episode_id_sub[k]),
                 )
-                and_series = pd.Series(
-                    and_chunk[orig].astype(float), index=pool[ii[orig]].series.index
-                )
+                row = (unpack_row(and_chunk[orig], n_rows) if packed is not None
+                       else and_chunk[orig])
+                and_series = pd.Series(row.astype(float), index=pool[ii[orig]].series.index)
                 pairs.append(
                     _make_composed_event(pool[ii[orig]], pool[jj[orig]], and_series, gate_result)
                 )
@@ -590,7 +671,10 @@ class ANDComposer:
                 if len(triples) >= effective_max_triples:
                     break
 
-                and_ij = bool_matrix[idx_a] & bool_matrix[idx_b]  # (n_rows,)
+                if packed is not None:
+                    and_ij = packed[idx_a] & packed[idx_b]        # (n_words,)
+                else:
+                    and_ij = bool_matrix[idx_a] & bool_matrix[idx_b]  # (n_rows,)
 
                 # k > idx_b ensures unique triples (seed enumerated as i < j)
                 valid_k = np.where(valid_mask[idx_a] & valid_mask[idx_b])[0]
@@ -618,15 +702,22 @@ class ANDComposer:
                     k_chunk = valid_k[k_start:k_end]
 
                     # Pass 1: cheap volume check
-                    and_ijk = and_ij[None, :] & bool_matrix[k_chunk]  # (K, n_rows)
-                    n_act_t = and_ijk.sum(axis=1).astype(np.int32)
+                    if packed is not None:
+                        and_ijk = and_ij[None, :] & packed[k_chunk]
+                        n_act_t = row_counts(and_ijk).astype(np.int32)
+                    else:
+                        and_ijk = and_ij[None, :] & bool_matrix[k_chunk]  # (K, n_rows)
+                        n_act_t = and_ijk.sum(axis=1).astype(np.int32)
 
                     sub_t = np.where(n_act_t >= min_act_floor)[0]
                     if len(sub_t) == 0:
                         continue
 
                     # Pass 2: full gate on volume-passing subset
-                    counts_t = and_ijk[sub_t].astype(np.float64) @ one_hot
+                    and_t = and_ijk[sub_t]
+                    counts_t = (
+                        packed_months(and_t) if packed is not None else month_counts(and_t)
+                    )
                     n_act_s = n_act_t[sub_t].astype(np.float64)
                     n_active_s = (counts_t > 0).sum(axis=1)  # diagnostic only
                     max_conc_s = counts_t.max(axis=1) / n_act_s  # diagnostic only
@@ -635,9 +726,15 @@ class ANDComposer:
                     var_t = sum_sq_dev_t / n_months_dof
                     id_t = np.where(mean_tpm_s > 0, var_t / mean_tpm_s, np.inf)
                     # Episode-level stats (#226) — same treatment as the pair loop.
-                    n_episodes_t, episode_tpm_t, episode_id_t = _episode_stats(
-                        and_ijk[sub_t].astype(bool), p.episode_gap, n_total_months, one_hot
-                    )
+                    if packed is not None:
+                        n_episodes_t, episode_tpm_t, episode_id_t = _episode_stats_packed(
+                            and_t, p.episode_gap, n_total_months, packed_months,
+                        )
+                    else:
+                        n_episodes_t, episode_tpm_t, episode_id_t = _episode_stats(
+                            and_t.astype(bool), p.episode_gap, n_total_months, one_hot,
+                            month_counts,
+                        )
 
                     if _gate is not None:
                         gate_t = _gate_pass(
@@ -667,8 +764,10 @@ class ANDComposer:
                             n_episodes=int(n_episodes_t[m]),
                             episode_index_of_dispersion=float(episode_id_t[m]),
                         )
+                        row_t = (unpack_row(and_ijk[orig_m], n_rows) if packed is not None
+                                 else and_ijk[orig_m])
                         and_series = pd.Series(
-                            and_ijk[orig_m].astype(float),
+                            row_t.astype(float),
                             index=pool[idx_a].series.index,
                         )
                         triples.append(
@@ -849,6 +948,7 @@ def _build_composition_pool(events: list[RawEvent]) -> list[RawEvent]:
 
 def _episode_stats(
     and_bool: np.ndarray, gap: int, n_total_months: int, one_hot: np.ndarray,
+    month_counts: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Batched episode rate/count/dispersion for a ``(K, n_rows)`` boolean
     AND matrix — the same episode-counting semantics
@@ -890,7 +990,10 @@ def _episode_stats(
     )
 
     if n_total_months > 1:
-        epi_counts = starts.astype(np.float64) @ one_hot
+        epi_counts = (
+            month_counts(starts) if month_counts is not None
+            else starts.astype(np.float64) @ one_hot
+        )
         emu = epi_counts.mean(axis=1)
         evar = epi_counts.var(axis=1, ddof=1)
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -899,6 +1002,29 @@ def _episode_stats(
     else:
         episode_id = np.full(and_bool.shape[0], np.nan)
 
+    return n_episodes, episode_tpm, episode_id
+
+
+def _episode_stats_packed(
+    words: np.ndarray, gap: int, n_total_months: int, packed_months,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """:func:`_episode_stats` on bit-packed rows — same formulas on the same
+    exact integer counts, so the same values bit for bit."""
+    starts = episode_starts_packed(words, gap)
+    n_episodes = row_counts(starts)
+    episode_tpm = (
+        n_episodes.astype(np.float64) / n_total_months
+        if n_total_months > 0 else np.zeros(words.shape[0], dtype=np.float64)
+    )
+    if n_total_months > 1:
+        epi_counts = packed_months(starts)
+        emu = epi_counts.mean(axis=1)
+        evar = epi_counts.var(axis=1, ddof=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            episode_id = np.where(emu > 0, evar / emu, np.inf)
+        episode_id = np.where(n_episodes > 0, episode_id, np.nan)
+    else:
+        episode_id = np.full(words.shape[0], np.nan)
     return n_episodes, episode_tpm, episode_id
 
 
@@ -930,6 +1056,36 @@ def _build_one_hot_f32(month_index: np.ndarray, n_months: int) -> np.ndarray:
     one_hot = np.zeros((n_rows, n_months), dtype=np.float32)
     one_hot[np.arange(n_rows), month_index] = 1.0
     return one_hot
+
+
+class _MonthCounter:
+    """Per-row monthly counts of a ``(K, n_rows)`` 0/1 matrix.
+
+    When rows are in chronological order (``month_index`` non-decreasing and
+    non-negative — the normal case), each month is one contiguous block of
+    columns, so the counts are a single ``np.add.reduceat`` over the
+    block starts: one pass over the integer matrix, with no float64 copy of
+    it.  Otherwise it falls back to the one-hot matmul.  Both give the same
+    exact integer counts, returned as float64 like the matmul always did.
+    """
+
+    def __init__(self, month_index: np.ndarray, n_months: int, one_hot: np.ndarray):
+        self.n_months = int(n_months)
+        self.one_hot = one_hot
+        mi = np.asarray(month_index)
+        self.blocks = None
+        if mi.size and mi.min() >= 0 and np.all(mi[1:] >= mi[:-1]):
+            starts = np.flatnonzero(np.r_[True, mi[1:] != mi[:-1]])
+            self.blocks = (starts, mi[starts])
+
+    def __call__(self, mat: np.ndarray) -> np.ndarray:
+        if self.blocks is None:
+            return mat.astype(np.float64) @ self.one_hot
+        starts, months = self.blocks
+        out = np.zeros((mat.shape[0], self.n_months), dtype=np.float64)
+        if mat.shape[0]:
+            out[:, months] = np.add.reduceat(mat, starts, axis=1, dtype=np.int64)
+        return out
 
 
 def _validity_mask(pool: list[RawEvent]) -> np.ndarray:
