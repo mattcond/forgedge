@@ -99,6 +99,9 @@ _UNIT_MINUTES = {
     "h": 60, "H": 60,
     "d": 1440, "D": 1440,
     "w": 10080, "W": 10080,
+    # Calendar month (#310).  A nominal 30 days: used to order and compare
+    # timeframes, never to place month boundaries (those are calendar-based).
+    "MO": 43200, "mo": 43200, "Mo": 43200,
 }
 
 
@@ -148,9 +151,14 @@ def timeframe_minutes(timeframe: str) -> int:
     if m is None:
         raise ValueError(
             f"Unrecognised timeframe {timeframe!r}. "
-            "Expected format: '1D', '4H', '15m', '1W', etc."
+            "Expected format: '1D', '4H', '15m', '1W', '1MO', etc."
         )
     n, unit = int(m.group(1)), m.group(2)
+    if unit == "M":
+        raise ValueError(
+            f"Ambiguous timeframe {timeframe!r}: a lone 'M' is not accepted. "
+            "Use '1MO' for a calendar month or '1m' for a minute."
+        )
     if unit not in _UNIT_MINUTES:
         raise ValueError(
             f"Unknown timeframe unit {unit!r} in {timeframe!r}. "

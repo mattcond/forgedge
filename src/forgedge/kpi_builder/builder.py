@@ -37,6 +37,7 @@ import pandas as pd
 
 from . import indicators as ta
 from .config import DEFAULT_CONFIG, load_kpi_config
+from .multi_timeframe import MultiTimeframeConfig, multi_timeframe_features
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ def build_features(
     timestamp_unit: str = "ms",
     add_color: bool = True,
     sort_output: bool = True,
+    multi_timeframe=None,
 ) -> pd.DataFrame:
     """Compute the base KPI features from raw candles.
 
@@ -117,6 +119,14 @@ def build_features(
         Add the built-in ``color`` column (+1 green / -1 red / 0 doji).
     sort_output : bool
         Return sorted chronologically by ``output_timestamp_col``.
+    multi_timeframe : MultiTimeframeConfig, dict or None
+        Also compute indicators on timeframes **above** the candles' own,
+        re-aggregated from them with no look-ahead (#310; see
+        :mod:`forgedge.kpi_builder.multi_timeframe`).  A ``dict`` is passed
+        to :meth:`MultiTimeframeConfig.from_dict`; it can also be given as a
+        ``multi_timeframe`` block inside ``config``.  ``None`` (default):
+        output identical to before.  Columns are suffixed ``_SUC<TF>``
+        (censored) / ``_SUR<TF>`` (rolling).
 
     Returns
     -------
@@ -132,7 +142,12 @@ def build_features(
             f"Colonne disponibili: {list(candles.columns)}"
         )
 
-    cfg = _resolve_config(config)
+    cfg = dict(_resolve_config(config))
+    mtf_block = cfg.pop("multi_timeframe", None)
+    if multi_timeframe is None:
+        multi_timeframe = mtf_block
+    if multi_timeframe is not None and not isinstance(multi_timeframe, MultiTimeframeConfig):
+        multi_timeframe = MultiTimeframeConfig.from_dict(multi_timeframe)
     df = candles.copy()
 
     # ── Output datetime column (also the ordering key) ────────────────────────
@@ -176,6 +191,10 @@ def build_features(
 
     for res in outputs:
         df = df.join(res, how="left")
+
+    if multi_timeframe is not None:
+        mtf_cols = multi_timeframe_features(df, multi_timeframe, order_on=order_on)
+        df = pd.concat([df, mtf_cols], axis=1)
 
     if sort_output:
         df = df.sort_values(output_timestamp_col).reset_index(drop=True)

@@ -107,6 +107,61 @@ grounds, not technical ones**: named patterns encode fixed human thresholds,
 whereas `candle_features()`'s continuous geometry lets FORGE derive its own
 asset-adaptive thresholds, which is preferred for automatic discovery.
 
+#### Multi-timeframe indicators (`multi_timeframe=`, #310)
+
+`build_features` can also compute indicators on timeframes **above** the
+candles' own, re-aggregating them itself, so events can combine price action
+across timeframes. The operational timeframe (target, backtest, regime, M2/M3)
+stays the base bar's.
+
+```python
+from forgedge.kpi_builder import MultiTimeframeConfig
+
+kpi = build_features(
+    candles, timestamp_col="open_time",
+    multi_timeframe=MultiTimeframeConfig(
+        base_timeframe="1H",                 # declared timeframe of the candles
+        timeframes=["4H", "1D", "1W"],       # must be reachable from the base
+        mode="censored",                     # or "rolling"
+        min_bucket_completeness=0.80,
+    ),
+)
+# -> close_ema_09_SUC4H, close_rsi_14_SUC1D, ratio_close_ema09_ema96_SUC1W (M1), ...
+```
+
+- **Reachability** (static table `REACHABLE_TIMEFRAMES`): e.g. `"1H" → 2H, 4H,
+  6H, 12H, 1D, 1W, 1MO`. Anything else, or a base not in the table, is
+  rejected with the valid values. Month is `1MO`; a lone `M` is rejected
+  (`1MO` = month, `1m` = minute).
+- **Buckets** (UTC): hours/minutes on the midnight-aligned grid, `1D` at
+  midnight, `1W` from Monday, `1MO` calendar month. Open = first open, high =
+  max, low = min, close = last close, volume = sum. Incomplete buckets are kept
+  with a `UserWarning` when below `min_bucket_completeness` × the typical bar
+  count *observed in the data* (sessions have fewer bars per day than 24/7).
+- **`censored`** (suffix `_SUC<TF>`, default): bar *t* carries the last bucket
+  already **closed** at the close of *t* (a bucket ending with *t* included);
+  the value stays put until the next bucket closes.
+- **`rolling`** (suffix `_SUR<TF>`): the current bucket is **partial** (bucket
+  open … bar *t*); the indicator is computed on the closed buckets **plus** the
+  partial one, exactly. Supported for SMA, EMA, RSI, Bollinger, returns,
+  volatility, rolling min/max, max-drawdown (other indicators are rejected in
+  this mode). On the bar that closes a bucket the two modes coincide.
+- **Windows stay in bars of the aggregated timeframe** (EMA 20 on 12H = 20 bars
+  of 12H = 10 days).
+- **Indicators**: a reduced default set per timeframe (`DEFAULT_MTF_INDICATORS`:
+  EMA 9/25/96, RSI 14, Bollinger 20, returns 1/3/12, volatility 12 on `close`,
+  ~15 columns per timeframe); pass `indicators=` (same format as `config`) to
+  change it. Regime, candle geometry and lags are not computed on higher
+  timeframes.
+- **Event Discovery**: re-aggregated columns are paired **within their own
+  timeframe** only (e.g. `ratio_close_ema09_ema96_SUC4H`); pairing a timeframe
+  with the base (`X` vs `X_SU…`) is out of scope (#311).
+- **Recipe**: `minimal_kpi_recipe(candidate, multi_timeframe=cfg)` records the
+  base timeframe, timeframes, mode, completeness threshold, indicators and the
+  **minimum history** needed (`min_history_days`, e.g. an EMA 200 on 1W ≈ 200
+  weeks); `recipe.rebuild(candles)` reproduces the columns.
+- Default `None`: the KPI Table is unchanged.
+
 ### Validating data quality: `summary_report`
 
 Before feeding a table to `forge()`, run a cheap diagnostic pass over the
