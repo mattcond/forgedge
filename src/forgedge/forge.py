@@ -1081,9 +1081,14 @@ def forge(
         initargs=(alpha_frame, rule_discovery_config, effective_budget),
         chunksize=_rd_chunksize(len(m3_pairs), m3_workers),
     )
-    for (contract, _), response in zip(m3_pairs, report.track(
+    # Iterate the responses themselves (not `zip(m3_pairs, ...)`): zip stops
+    # on the shorter input without resuming the generator, which would leave
+    # the worker pool — and its memory — alive until garbage collection,
+    # i.e. through M4.  Exhausting the generator closes the pool here.
+    for i, response in enumerate(report.track(
         responses, desc="M3 Rule Discovery", total=len(m3_pairs),
     )):
+        contract = m3_pairs[i][0]
         rule_responses.append((contract, response))
         if not ledger.m3_grid_cells and response.grid_results:
             ledger.m3_grid_cells = len(response.grid_results)

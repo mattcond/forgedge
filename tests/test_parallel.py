@@ -135,3 +135,18 @@ def test_forge_parallel_identical(monkeypatch, two_pass):
 def test_forge_rejects_bad_n_jobs():
     with pytest.raises(ValueError):
         forge(_table(n=300), timeframe="1H", n_jobs=0, progress=False)
+
+
+def test_ordered_map_pool_closed_when_exhausted(monkeypatch):
+    """The worker pool must be torn down as soon as its results are consumed
+    (forge's M3 loop used to leave it alive through M4)."""
+    import multiprocessing as mp_
+    if "fork" not in mp_.get_all_start_methods():
+        pytest.skip("fork unavailable")
+    monkeypatch.setattr(par, "start_method", lambda: "fork")
+    gen = par.ordered_map(abs, list(range(-20, 0)), 2)
+    out = []
+    for x in gen:
+        out.append(x)
+    assert out == list(range(20, 0, -1))
+    assert mp_.active_children() == []
