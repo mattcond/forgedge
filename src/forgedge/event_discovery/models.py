@@ -585,9 +585,13 @@ class _ActivationField:
     under the public name) are still read correctly.
     """
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, pack_on_set: bool = True):
         self.name = name
         self.slot = f"_{name}_packed"
+        # False: store as given and pack only on an explicit `pack(obj)` —
+        # for short-lived objects (most raw events are gated and dropped at
+        # once) where packing on every assignment would cost more than it saves.
+        self.pack_on_set = pack_on_set
 
     def __get__(self, obj, objtype=None):
         if obj is None:
@@ -601,7 +605,20 @@ class _ActivationField:
 
     def __set__(self, obj, value) -> None:
         obj.__dict__.pop(self.name, None)
-        obj.__dict__[self.slot] = _PackedActivation.pack(value)
+        obj.__dict__[self.slot] = _PackedActivation.pack(value) if self.pack_on_set else value
+
+    def pack(self, obj) -> None:
+        """Pack the value currently held by ``obj`` (no-op if already packed)."""
+        v = obj.__dict__.get(self.slot, obj.__dict__.get(self.name))
+        obj.__dict__.pop(self.name, None)
+        obj.__dict__[self.slot] = _PackedActivation.pack(v)
+
+    def set_packed(self, obj, codes: np.ndarray, index: pd.Index, name) -> None:
+        """Store an already-packed activation (int8 codes, -1 = NaN)."""
+        obj.__dict__.pop(self.name, None)
+        codes = np.asarray(codes, dtype=np.int8)
+        codes.flags.writeable = False
+        obj.__dict__[self.slot] = _PackedActivation(codes, index, name)
 
 
 @dataclass
@@ -1267,5 +1284,34 @@ def _apply_component(comp: "EventComponent", df: pd.DataFrame) -> pd.Series:
 # installed after the dataclasses are built so their generated __init__,
 # fields(), repr and replace() are unchanged and simply go through the
 # descriptor.
-RawEvent.series = _ActivationField("series")
+RawEvent.series = _ActivationField("series", pack_on_set=False)
 EventCandidate.event_series = _ActivationField("event_series")
+
+
+def pack_raw_event(ev: "RawEvent") -> "RawEvent":
+    """Pack a raw event's activation in place (int8 storage); returns ``ev``.
+
+    Called where a raw event outlives its generation-and-gate step: events
+    that pass the gate, retained raw events, composition pools.
+    """
+    RawEvent.__dict__["series"].pack(ev)
+    return ev
+
+
+
+def share_activation(candidate: "EventCandidate", raw: "RawEvent") -> None:
+    """Point ``raw``'s activation at ``candidate``'s stored one (no copy)."""
+    src = EventCandidate.__dict__["event_series"]
+    v = candidate.__dict__.get(src.slot, candidate.__dict__.get(src.name))
+    dst = RawEvent.__dict__["series"]
+    raw.__dict__.pop(dst.name, None)
+    raw.__dict__[dst.slot] = v
+
+
+
+def activation_index(obj) -> pd.Index:
+    """Index of a raw event's / candidate's activation without decoding it."""
+    cls = type(obj)
+    field_ = cls.__dict__.get("series") or cls.__dict__.get("event_series")
+    v = obj.__dict__.get(field_.slot, obj.__dict__.get(field_.name))
+    return v.index

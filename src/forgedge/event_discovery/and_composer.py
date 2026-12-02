@@ -78,7 +78,14 @@ from .bitpack import (
     unpack_row,
 )
 from .consistency_gate import ConsistencyGate, _build_month_index, _eff_max_dispersion, _gate_pass
-from .models import EventCandidate, EventComponent, GateResult, RawEvent
+from .models import (
+    EventCandidate,
+    EventComponent,
+    GateResult,
+    RawEvent,
+    activation_index,
+    share_activation,
+)
 
 # Sentinel used as the default for the ``gate`` parameter of
 # ``ANDComposer.compose()``.  Distinguishes "caller did not pass gate"
@@ -658,10 +665,12 @@ class ANDComposer:
                 )
                 row = (unpack_row(and_chunk[orig], n_rows) if packed is not None
                        else and_chunk[orig])
-                and_series = pd.Series(row.astype(float), index=pool[ii[orig]].series.index)
-                pairs.append(
-                    _make_composed_event(pool[ii[orig]], pool[jj[orig]], and_series, gate_result)
-                )
+                # Stored packed straight from the 0/1 row (the decoded series
+                # is float64 0/1 on the first constituent's index, as before);
+                # a full float copy per kept pair is never materialised.
+                ev = _make_composed_event(pool[ii[orig]], pool[jj[orig]], None, gate_result)
+                _set_activation_codes(ev, row, activation_index(pool[ii[orig]]))
+                pairs.append(ev)
 
         # ----------------------------------------------------------------
         # Triple enumeration — pair-seeded, two-pass, no pool cap
@@ -766,19 +775,15 @@ class ANDComposer:
                         )
                         row_t = (unpack_row(and_ijk[orig_m], n_rows) if packed is not None
                                  else and_ijk[orig_m])
-                        and_series = pd.Series(
-                            row_t.astype(float),
-                            index=pool[idx_a].series.index,
+                        ev_t = _make_composed_event(
+                            pool[idx_a],
+                            pool[idx_b],
+                            None,
+                            gate_result,
+                            third=pool[k_chunk[orig_m]],
                         )
-                        triples.append(
-                            _make_composed_event(
-                                pool[idx_a],
-                                pool[idx_b],
-                                and_series,
-                                gate_result,
-                                third=pool[k_chunk[orig_m]],
-                            )
-                        )
+                        _set_activation_codes(ev_t, row_t, activation_index(pool[idx_a]))
+                        triples.append(ev_t)
 
         return pairs + triples
 
@@ -882,11 +887,15 @@ def raw_event_from_candidate(candidate: EventCandidate) -> RawEvent:
             f"got {len(candidate.components)} components on "
             f"{candidate.event_id!r}"
         )
-    return RawEvent(
-        series=candidate.event_series,
+    raw = RawEvent(
+        series=None,
         component=candidate.components[0],
         gate_result=candidate.consistency_gate,
     )
+    # Share the candidate's stored (packed, immutable) activation instead of
+    # decoding it to a full float Series per pool event.
+    share_activation(candidate, raw)
+    return raw
 
 
 # ---------------------------------------------------------------------------
@@ -1141,6 +1150,12 @@ def _validity_mask(pool: list[RawEvent]) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # Composed event constructor
 # ---------------------------------------------------------------------------
+
+def _set_activation_codes(ev: RawEvent, row: np.ndarray, index: pd.Index) -> None:
+    """Store a 0/1 AND row as ``ev``'s packed activation (unnamed, float64 on
+    decode — exactly ``pd.Series(row.astype(float), index=index)``)."""
+    RawEvent.__dict__["series"].set_packed(ev, np.asarray(row).astype(np.int8), index, None)
+
 
 def _make_composed_event(
     a: RawEvent,
