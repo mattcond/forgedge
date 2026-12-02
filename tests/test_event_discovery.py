@@ -2218,7 +2218,11 @@ class TestBugRegressions:
         raw = raw_event_from_candidate(candidate)
         assert raw.component is comp
         assert raw.gate_result is g
-        assert raw.series is series
+        # Activations are stored packed and rebuilt on read, so the Series
+        # object differs; the data must be identical and the stored (packed)
+        # activation shared with the candidate, not copied.
+        pd.testing.assert_series_equal(raw.series, series, check_exact=True)
+        assert raw.__dict__["_series_packed"] is candidate.__dict__["_event_series_packed"]
 
         # Round-trips back to a fresh EventCandidate with a new event_id.
         rebuilt = raw_event_to_candidate(
