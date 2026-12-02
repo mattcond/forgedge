@@ -690,7 +690,8 @@ def forge(
         The progress bar uses ``tqdm`` when installed, else a built-in textual
         fallback.
     n_jobs : int, default 2
-        Worker processes for Alpha Discovery's per-candidate loop (both
+        Worker processes for Event Discovery's per-feature transform /
+        generate / gate loop, Alpha Discovery's per-candidate loop (both
         composition passes) and Rule Discovery's per-contract backtests;
         ``-1`` uses every core, ``1`` runs sequentially.  Results are
         identical for any value (items are independent and collected in
@@ -858,7 +859,8 @@ def forge(
     else:
         report.stage("M1 Event Discovery — mining event candidates…")
         ed = EventDiscovery(
-            enriched, config=event_discovery_config, time_budget=time_budget
+            enriched, config=event_discovery_config, time_budget=time_budget,
+            n_jobs=n_jobs_eff,
         )
         candidates = ed.run()
         alpha_frame = ed.df

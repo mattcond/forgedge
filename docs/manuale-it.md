@@ -498,7 +498,7 @@ forge(
 ) -> ForgeResult
 ```
 
-`n_jobs` (default `2`, `-1` = tutti i core, `1` = sequenziale) distribuisce su processi worker il ciclo per candidato di Alpha Discovery e i backtest per contratto di Rule Discovery — `fork` su Linux, `spawn` altrove, BLAS limitato a un thread per worker. I risultati sono identici per qualunque valore; il picco di memoria cresce con il numero di worker. Misurato su 4 core: pipeline completa ADA 1D 31.8 s → 22.3 s (2) → 15.6 s (4); vedi `examples/benchmark_parallel.py`.
+`n_jobs` (default `2`, `-1` = tutti i core, `1` = sequenziale) distribuisce su processi worker il ciclo per feature (trasformazioni, generazione, gate) di Event Discovery, il ciclo per candidato di Alpha Discovery e i backtest per contratto di Rule Discovery — `fork` su Linux, `spawn` altrove, BLAS limitato a un thread per worker. I risultati sono identici per qualunque valore; il picco di memoria cresce con il numero di worker. Misurato su 4 core: pipeline completa ADA 1D 31.8 s → 22.3 s (2) → 15.6 s (4); vedi `examples/benchmark_parallel.py`.
 
 `manual_events` e `event_discovery_config` sono mutuamente esclusivi — passare entrambi solleva `ValueError`. `ticker` ricade su `alpha_config.asset`, poi su `asset`, quando non passato esplicitamente.
 
