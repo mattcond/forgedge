@@ -69,6 +69,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from ..alpha_discovery.models import AlphaContract
@@ -328,6 +329,40 @@ def grade_guided_compose(
             if ga is None or gb is None or not _pair_matches_stratum(ga, gb, _grades):
                 return None
             return "|".join(sorted((a.component.source_feature, b.component.source_feature)))
+
+        def _batch_codes(pool_, ii, jj, _grades: FrozenSet[str] = grades):
+            """Vectorized ``feature_pair_stratify`` over pairs ``(ii, jj)``:
+            an int code per pair (equal codes ⇔ equal keys, -1 ⇔ None)."""
+            g_code = {g: c for c, g in enumerate(sorted({*grade_of.values()}))}
+            gr = np.array([g_code.get(grade_of.get(id(r)), -1) for r in pool_], dtype=np.int64)
+            names = [r.component.source_feature for r in pool_]
+            uniq = sorted(set(names))
+            rank_of = {nm: k for k, nm in enumerate(uniq)}
+            fr = np.array([rank_of[nm] for nm in names], dtype=np.int64)
+            ga, gb = gr[ii], gr[jj]
+            gl = sorted(g_code[g] for g in _grades if g in g_code)
+            if len(_grades) == 1:
+                match = (ga == gl[0]) & (gb == gl[0]) if gl else np.zeros(len(ii), bool)
+            elif len(gl) == 2:
+                match = ((ga == gl[0]) & (gb == gl[1])) | ((ga == gl[1]) & (gb == gl[0]))
+            else:
+                match = np.zeros(len(ii), bool)
+            match &= (ga >= 0) & (gb >= 0)
+            lo = np.minimum(fr[ii], fr[jj])
+            hi = np.maximum(fr[ii], fr[jj])
+            pid = lo * len(uniq) + hi
+            codes = np.full(len(ii), -1, dtype=np.int64)
+            if match.any():
+                # Map each distinct (lo, hi) to its exact string key, so keys
+                # that collide as strings collide as codes too.
+                up, inv = np.unique(pid[match], return_inverse=True)
+                keys = ["|".join((uniq[int(u) // len(uniq)], uniq[int(u) % len(uniq)])) for u in up]
+                kidx = {}
+                key_code = np.array([kidx.setdefault(k, len(kidx)) for k in keys], dtype=np.int64)
+                codes[match] = key_code[inv.ravel()]
+            return codes
+
+        feature_pair_stratify.batch_codes = _batch_codes
 
         def triple_third_filter(
             a: RawEvent, b: RawEvent, c: RawEvent, _root: str = root,
