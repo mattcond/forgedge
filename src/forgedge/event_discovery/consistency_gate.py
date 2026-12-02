@@ -239,7 +239,9 @@ class ConsistencyGate:
         -------
         GateResult
         """
-        active = event_series.fillna(0).values.astype(bool)
+        # NaN → inactive, any non-zero → active (== fillna(0).astype(bool)).
+        v = np.asarray(event_series, dtype=float)
+        active = (v != 0.0) & ~np.isnan(v)
         period_counts = _count_by_month(active, month_index, n_total_months)
         return self.evaluate(active, period_counts, n_total_months, month_index)
 

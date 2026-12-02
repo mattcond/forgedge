@@ -24,6 +24,7 @@ from ..unset import UNSET
 from ..resolver import resolve_config
 from .and_composer import ANDComposer
 from .classifier import TypeClassifier
+from ..parallel import effective_workers, ordered_map, resolve_n_jobs
 from .consistency_gate import (
     ConsistencyGate,
     _build_month_index,
@@ -225,6 +226,11 @@ class EventDiscovery:
         Event Discovery never sees returns, so no purge/embargo applies here
         — only the boundary alignment.  ``None`` (default) keeps the
         config-driven split.
+    n_jobs : int
+        Worker processes for the per-feature transform / generate / gate loop
+        (``-1`` = every core).  Default ``1`` (sequential).  Results are
+        identical for any value; ``retain_raw_events=True`` and small tables
+        stay sequential.
     """
 
     def __init__(
@@ -232,7 +238,9 @@ class EventDiscovery:
         kpi_table: pd.DataFrame,
         config: Optional[DiscoveryConfig] = None,
         time_budget: Optional["TimeBudget"] = None,
+        n_jobs: int = 1,
     ):
+        self.n_jobs = resolve_n_jobs(n_jobs)
         self.df = kpi_table.copy()
         self.config = resolve_config(config or DiscoveryConfig(), "event_discovery")
         self.time_budget = time_budget
@@ -346,9 +354,9 @@ class EventDiscovery:
         extended_df.index = self.df.index
         self.df = extended_df
 
-        # Step 2 — apply temporal transforms (IS)
-        transformer = TransformLayer()
-        transformed_series = transformer.transform_all(extended_df, derived_meta)
+        # Step 2 — temporal transforms (IS) are applied per feature column
+        # inside the generation loop below, so one column's transformed
+        # series exist only while its events are generated and gated.
 
         # Steps 3-4 — generate boolean events and gate them per batch (IS).
         # Interleaved rather than "generate everything, then filter" (#232):
@@ -383,8 +391,37 @@ class EventDiscovery:
                 if result.passed:
                     passing_single.append(ev)
 
-        for ts in transformed_series:
-            _gate_batch(ev_gen.generate_from_transformed(ts, ts_col=cfg.timestamp_col))
+        # Continuous features: transform → generate → gate, one feature
+        # column at a time.  Columns are independent, so with `n_jobs > 1`
+        # they are spread over worker processes; each worker returns only its
+        # *passing* events (activation compressed to int8) plus every event's
+        # GateResult scalars, in column order — identical to the sequential
+        # run.  Retaining the full raw population needs every event back in
+        # this process, so `retain_raw_events` stays sequential.
+        cols = [c for c in derived_meta if c in extended_df.columns]
+        workers = (
+            1 if raw_events is not None
+            else effective_workers(self.n_jobs, len(cols), _MIN_COLUMNS_PER_WORKER)
+        )
+        if workers <= 1:
+            transformer = TransformLayer()
+            for col in cols:
+                for ts in _transform_column(transformer, extended_df, col, derived_meta[col]):
+                    _gate_batch(ev_gen.generate_from_transformed(ts, ts_col=cfg.timestamp_col))
+        else:
+            index = extended_df.index
+            for passing, results in ordered_map(
+                _ed_worker_column, cols, workers,
+                initializer=_ed_worker_init,
+                initargs=(extended_df, derived_meta, cfg.gate_params,
+                          month_index, n_total_months, cfg.timestamp_col),
+                chunksize=max(1, len(cols) // (workers * 8)),
+            ):
+                for r in results:
+                    gate_stats.add(r)
+                for ev in passing:
+                    ev.series = _decode_activation(ev.series, index)
+                    passing_single.append(ev)
 
         for col in binary_cls:
             if col in self.df.columns:
@@ -999,20 +1036,39 @@ def _count_zero_months(series: pd.Series, timestamps: pd.Series) -> int:
     int
         Number of calendar months with zero activations.
     """
-    # Strip both indices before groupby to avoid DatetimeIndex vs RangeIndex
-    # alignment failures (event_series carries DatetimeIndex from the pipeline).
-    if isinstance(series.index, pd.DatetimeIndex):
-        periods = series.index.to_period("M")
-    else:
-        periods = pd.DatetimeIndex(timestamps.values).to_period("M")
-    active_vals = series.fillna(0).values.astype(bool)
-    counts = pd.Series(active_vals, index=periods).groupby(level=0).sum()
-    p_min, p_max = periods.min(), periods.max()
-    if pd.isnull(p_min) or pd.isnull(p_max):
+    # Month of every row, from the series' own DatetimeIndex when it has one
+    # (event_series carries it from the pipeline), else from `timestamps`.
+    # The per-row month ordinals are computed once per source object and
+    # reused across candidates; counting is a bincount over the full
+    # first..last month span, so months absent from the data count as zero.
+    src = series.index if isinstance(series.index, pd.DatetimeIndex) else timestamps
+    ords = _month_ordinals(src)
+    valid = ords != _NAT_ORD
+    if not valid.any():
         return 0
-    all_months = pd.period_range(p_min, p_max, freq="M")
-    counts = counts.reindex(all_months, fill_value=0)
+    v = np.asarray(series, dtype=float)
+    active = ((v != 0.0) & ~np.isnan(v))[valid]
+    o = ords[valid]
+    lo = int(o.min())
+    counts = np.bincount(o - lo, weights=active.astype(np.float64),
+                         minlength=int(o.max()) - lo + 1)
     return int((counts == 0).sum())
+
+
+_NAT_ORD = np.iinfo(np.int64).min
+_MONTH_ORD_CACHE: list = []  # [(source object, ordinals)] — one entry
+
+
+def _month_ordinals(src) -> np.ndarray:
+    """Per-row ``Period("M")`` ordinals of a DatetimeIndex / datetime Series
+    (NaT → ``_NAT_ORD``), cached on the identity of ``src``."""
+    if (_MONTH_ORD_CACHE and _MONTH_ORD_CACHE[0][0] is src
+            and len(_MONTH_ORD_CACHE[0][1]) == len(src)):
+        return _MONTH_ORD_CACHE[0][1]
+    idx = src if isinstance(src, pd.DatetimeIndex) else pd.DatetimeIndex(np.asarray(src))
+    ords = np.asarray(idx.to_period("M").asi8, dtype=np.int64)
+    _MONTH_ORD_CACHE[:] = [(src, ords)]
+    return ords
 
 
 def _make_event_id(components: list[EventComponent], idx: int) -> str:
@@ -1052,3 +1108,71 @@ def _make_event_id(components: list[EventComponent], idx: int) -> str:
     transform_str = "x".join(parts)
     return f"EVT-{feature}-{transform_str}-{idx:04d}"
 
+
+
+# ---------------------------------------------------------------------------
+# Per-feature transform → generate → gate (shared by the sequential path and
+# the parallel workers)
+# ---------------------------------------------------------------------------
+
+_MIN_COLUMNS_PER_WORKER = 8
+_ED_WORKER: Optional[dict] = None
+
+
+def _transform_column(transformer, df: pd.DataFrame, col: str, meta):
+    """``TransformLayer.transform_all`` for one column (same call, same order)."""
+    return transformer.transform_one(
+        df[col], col, meta.is_scale_free,
+        feature_params=meta.params,
+        source_cols=meta.source_cols,
+        allowed_transforms=getattr(meta, "transforms", None),
+    )
+
+
+def _encode_activation(series: pd.Series):
+    """Compact a {0, 1, NaN} activation for transfer: int8 codes (-1 = NaN).
+
+    Falls back to the series itself if it holds any other value, so the
+    decoded series is always identical to the original.
+    """
+    v = np.asarray(series, dtype=float)
+    nan = np.isnan(v)
+    if not np.all(nan | (v == 0.0) | (v == 1.0)):
+        return series
+    codes = v.astype(np.int8, copy=True) if not nan.any() else np.where(nan, 0, v).astype(np.int8)
+    codes[nan] = -1
+    return ("int8", codes, series.dtype.str, series.name)
+
+
+def _decode_activation(enc, index: pd.Index) -> pd.Series:
+    if not isinstance(enc, tuple):
+        return enc
+    _, codes, dtype, name = enc
+    v = codes.astype(np.dtype(dtype))
+    v[codes == -1] = np.nan
+    return pd.Series(v, index=index, name=name)
+
+
+def _ed_worker_init(df, derived_meta, gate_params, month_index, n_total_months, ts_col) -> None:
+    global _ED_WORKER
+    _ED_WORKER = dict(
+        df=df, meta=derived_meta, gate=ConsistencyGate(gate_params),
+        month_index=month_index, n_total_months=n_total_months, ts_col=ts_col,
+        transformer=TransformLayer(), ev_gen=EventGenerator(),
+    )
+
+
+def _ed_worker_column(col: str):
+    """Transform, generate and gate one feature column; return its passing
+    events (activation compressed) and every event's ``GateResult``."""
+    w = _ED_WORKER
+    passing, results = [], []
+    for ts in _transform_column(w["transformer"], w["df"], col, w["meta"][col]):
+        for ev in w["ev_gen"].generate_from_transformed(ts, ts_col=w["ts_col"]):
+            r = w["gate"].evaluate_series(ev.series, w["month_index"], w["n_total_months"])
+            ev.gate_result = r
+            results.append(r)
+            if r.passed:
+                ev.series = _encode_activation(ev.series)
+                passing.append(ev)
+    return passing, results

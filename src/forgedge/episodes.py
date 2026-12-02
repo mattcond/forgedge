@@ -77,25 +77,22 @@ def episode_starts(active: np.ndarray, gap: int = 1) -> np.ndarray:
     if active.size == 0:
         return active
 
-    # Bridge interruptions of <= gap bars between two active stretches.
-    bridged = active.copy()
-    if gap > 0:
-        idx = np.flatnonzero(active)
-        if idx.size > 1:
-            ends = idx[:-1]
-            starts = idx[1:]
-            hole = starts - ends - 1  # inactive bars between consecutive activations
-            fill_mask = (hole > 0) & (hole <= gap)
-            for e, s in zip(ends[fill_mask], starts[fill_mask]):
-                bridged[e + 1: s] = True
-
-    prev = np.empty_like(bridged)
-    prev[0] = False
-    prev[1:] = bridged[:-1]
-    starts_mask = bridged & ~prev
-    # Position the marks back on real activations: a bridged gap bar that opens
-    # a bridged run is not itself an activation and must not be marked.
-    return starts_mask & active
+    # An episode opens on the first activation, then on every activation
+    # preceded by more than ``gap`` inactive bars (interruptions of <= gap
+    # bars are bridged; ``gap <= 0`` bridges nothing, so only strictly
+    # consecutive activations share an episode).  A bridged run always starts
+    # on a real activation, so marking those positions directly is identical
+    # to bridging the holes and taking the run starts — without the former
+    # per-hole Python loop (issue: M1 speed-up, ~10× on 29k bars).
+    out = np.zeros_like(active)
+    idx = np.flatnonzero(active)
+    if idx.size == 0:
+        return out
+    opens = np.empty(idx.size, dtype=bool)
+    opens[0] = True
+    opens[1:] = (np.diff(idx) - 1) > max(int(gap), 0)
+    out[idx[opens]] = True
+    return out
 
 
 def _episode_starts_batch(active: np.ndarray, gap: int) -> np.ndarray:

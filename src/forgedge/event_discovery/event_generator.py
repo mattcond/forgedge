@@ -283,14 +283,17 @@ class EventGenerator:
             for z in ZSCORE_THRESHOLDS_HIGH:
                 thresholds.append((z, f"theoretical_z{z:.1f}", "above"))
         else:
-            for q in DIST_QUANTILES_LOW:
-                val = float(series.quantile(q))
+            # Every level in one pass over the data (one partition instead of
+            # one sort per level); identical values to per-level
+            # ``Series.quantile`` (linear interpolation) on the NaN-free input.
+            levels = list(DIST_QUANTILES_LOW) + list(DIST_QUANTILES_HIGH)
+            vals = np.quantile(np.asarray(series, dtype=float), levels)
+            n_low = len(DIST_QUANTILES_LOW)
+            for i, q in enumerate(levels):
                 label = f"distributional_p{int(round(q * 100)):02d}"
-                thresholds.append((val, label, "below"))
-            for q in DIST_QUANTILES_HIGH:
-                val = float(series.quantile(q))
-                label = f"distributional_p{int(round(q * 100)):02d}"
-                thresholds.append((val, label, "above"))
+                thresholds.append(
+                    (float(vals[i]), label, "below" if i < n_low else "above")
+                )
 
         return thresholds
 
@@ -323,9 +326,13 @@ def _apply_threshold(
     pd.Series
         Float series with values in {0.0, 1.0, NaN}.
     """
-    if direction == "below":
-        return (series < threshold).astype(float).where(series.notna(), other=float("nan"))
-    return (series > threshold).astype(float).where(series.notna(), other=float("nan"))
+    # numpy, not pandas operators: called once per threshold (tens of
+    # thousands of times per run); same values, dtype, index and name.
+    v = np.asarray(series, dtype=float)
+    out = (v < threshold) if direction == "below" else (v > threshold)
+    out = out.astype(float)
+    out[np.isnan(v)] = np.nan
+    return pd.Series(out, index=series.index, name=series.name)
 
 
 def _apply_crossing(
@@ -360,15 +367,20 @@ def _apply_crossing(
     pd.Series
         Float series with values in {0.0, 1.0, NaN}.
     """
+    v = np.asarray(series, dtype=float)
+    prev = np.empty_like(v)
+    if v.size:
+        prev[0] = np.nan
+        prev[1:] = v[:-1]
     if direction == "below":
-        current = series < threshold
-        previous = series.shift(1) >= threshold
+        current = v < threshold
+        previous = prev >= threshold
     else:
-        current = series > threshold
-        previous = series.shift(1) <= threshold
+        current = v > threshold
+        previous = prev <= threshold
     cross = (current & previous).astype(float)
-    cross[series.isna() | series.shift(1).isna()] = float("nan")
-    return cross
+    cross[np.isnan(v) | np.isnan(prev)] = np.nan
+    return pd.Series(cross, index=series.index, name=series.name)
 
 
 # ---------------------------------------------------------------------------
