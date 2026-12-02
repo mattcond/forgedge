@@ -537,6 +537,73 @@ class ActivationStats:
     n_eff: float = float("nan")
 
 
+class _PackedActivation:
+    """A {0, 1, NaN} float64 activation stored as int8 codes (-1 = NaN).
+
+    Keeps a reference to the original index (shared, not copied) and the
+    series name, so :meth:`series` rebuilds a Series equal in values, dtype,
+    index and name to the one stored.  1 byte per bar instead of 8.
+    """
+
+    __slots__ = ("codes", "index", "name")
+
+    def __init__(self, codes: np.ndarray, index: pd.Index, name):
+        self.codes = codes
+        self.index = index
+        self.name = name
+
+    @classmethod
+    def pack(cls, series):
+        """The packed form, or ``series`` itself when it is not a plain
+        float64 {0, 1, NaN} Series (stored verbatim, nothing changes)."""
+        if not isinstance(series, pd.Series) or series.dtype != np.float64:
+            return series
+        v = series.to_numpy()
+        nan = np.isnan(v)
+        if not np.all(nan | (v == 0.0) | (v == 1.0)):
+            return series
+        codes = np.where(nan, -1, v).astype(np.int8)
+        codes.flags.writeable = False
+        return cls(codes, series.index, series.name)
+
+    def series(self) -> pd.Series:
+        v = self.codes.astype(np.float64)
+        v[self.codes == -1] = np.nan
+        return pd.Series(v, index=self.index, name=self.name)
+
+
+class _ActivationField:
+    """Data descriptor storing an activation Series packed (see
+    :class:`_PackedActivation`) and returning a fresh, equal Series on access.
+
+    Activation series are the dominant memory cost of a large run (one
+    full-length float64 series per raw event / candidate: ~4 GB for 17k
+    candidates on 31k bars); packing cuts that 8x without changing any value.
+    Each read returns a new Series — callers that need to modify one assign
+    it back, which every caller in the library already does.  Objects
+    unpickled from before this change (series held directly in ``__dict__``
+    under the public name) are still read correctly.
+    """
+
+    def __init__(self, name: str):
+        self.name = name
+        self.slot = f"_{name}_packed"
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        d = obj.__dict__
+        if self.slot in d:
+            v = d[self.slot]
+        else:
+            v = d.get(self.name)  # legacy pickle: stored unpacked
+        return v.series() if isinstance(v, _PackedActivation) else v
+
+    def __set__(self, obj, value) -> None:
+        obj.__dict__.pop(self.name, None)
+        obj.__dict__[self.slot] = _PackedActivation.pack(value)
+
+
 @dataclass
 class RawEvent:
     """Intermediate event representation used inside the pipeline.
@@ -1194,3 +1261,11 @@ def _apply_component(comp: "EventComponent", df: pd.DataFrame) -> pd.Series:
         if comp.direction == "below":
             return (series < thr).astype(float).where(series.notna(), float("nan"))
         return (series > thr).astype(float).where(series.notna(), float("nan"))
+
+
+# Activation series are stored packed (int8) behind the same attribute names;
+# installed after the dataclasses are built so their generated __init__,
+# fields(), repr and replace() are unchanged and simply go through the
+# descriptor.
+RawEvent.series = _ActivationField("series")
+EventCandidate.event_series = _ActivationField("event_series")
