@@ -44,6 +44,8 @@ from .models import (
     GateResult,
     RawEvent,
     ValidationResult,
+    _PackedActivation,
+    pack_raw_event,
     EventWalkForwardConfig,
 )
 from .transform_layer import TransformLayer
@@ -386,6 +388,8 @@ class EventDiscovery:
                 result = gate.evaluate_series(ev.series, month_index, n_total_months)
                 ev.gate_result = result
                 gate_stats.add(result)
+                if raw_events is not None or result.passed:
+                    pack_raw_event(ev)  # retained: store the activation packed
                 if raw_events is not None:
                     raw_events.append(ev)
                 if result.passed:
@@ -420,7 +424,7 @@ class EventDiscovery:
                 for r in results:
                     gate_stats.add(r)
                 for ev in passing:
-                    ev.series = _decode_activation(ev.series, index)
+                    _restore_activation(ev, index)
                     passing_single.append(ev)
 
         for col in binary_cls:
@@ -1001,20 +1005,44 @@ def raw_event_to_candidate(
         n_eff=g.n_eff if g else float("nan"),
     )
 
-    # Attach DatetimeIndex so callers can call .resample() directly
-    series_dt = ev.series.copy()
-    series_dt.index = pd.DatetimeIndex(timestamps.values, name=timestamp_col)
-
-    return EventCandidate(
+    # Attach a DatetimeIndex so callers can call .resample() directly.  One
+    # index object per timestamps/name is shared by every candidate (it used
+    # to be rebuilt per candidate: ~n_bars * 8 bytes each, gigabytes across a
+    # large pool, for identical values).
+    dt_index = _shared_dt_index(timestamps, timestamp_col)
+    cand = EventCandidate(
         event_id=_make_event_id(components, idx),
         status="CANDIDATE",
         components=components,
         expression=comp.expression,
         activation_stats=stats,
         consistency_gate=g,
-        event_series=series_dt,
+        event_series=None,
         gate_params=gate_params,
     )
+    packed = ev.__dict__.get(RawEvent.__dict__["series"].slot)
+    if isinstance(packed, _PackedActivation) and len(packed.codes) == len(dt_index):
+        EventCandidate.__dict__["event_series"].set_packed(cand, packed.codes, dt_index, packed.name)
+    else:
+        series_dt = ev.series.copy()
+        series_dt.index = dt_index
+        cand.event_series = series_dt
+    return cand
+
+
+_DT_INDEX_CACHE: list = []  # [(timestamps object, name, DatetimeIndex)] — one entry
+
+
+def _shared_dt_index(timestamps: pd.Series, name) -> pd.DatetimeIndex:
+    """``pd.DatetimeIndex(timestamps.values, name=name)``, built once per
+    timestamps object and name and shared (immutable) by every candidate."""
+    if _DT_INDEX_CACHE:
+        src, nm, idx = _DT_INDEX_CACHE[0]
+        if src is timestamps and nm == name and len(idx) == len(timestamps):
+            return idx
+    idx = pd.DatetimeIndex(timestamps.values, name=name)
+    _DT_INDEX_CACHE[:] = [(timestamps, name, idx)]
+    return idx
 
 
 def _count_zero_months(series: pd.Series, timestamps: pd.Series) -> int:
@@ -1142,6 +1170,17 @@ def _encode_activation(series: pd.Series):
     codes = v.astype(np.int8, copy=True) if not nan.any() else np.where(nan, 0, v).astype(np.int8)
     codes[nan] = -1
     return ("int8", codes, series.dtype.str, series.name)
+
+
+def _restore_activation(ev, index: pd.Index) -> None:
+    """Re-attach a worker-encoded activation to ``ev`` in packed form, with
+    this process's index (no intermediate float Series)."""
+    enc = ev.series
+    if isinstance(enc, tuple) and np.dtype(enc[2]) == np.float64:
+        RawEvent.__dict__["series"].set_packed(ev, enc[1], index, enc[3])
+    else:
+        ev.series = _decode_activation(enc, index)
+        pack_raw_event(ev)
 
 
 def _decode_activation(enc, index: pd.Index) -> pd.Series:
