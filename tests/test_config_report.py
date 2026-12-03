@@ -1250,10 +1250,15 @@ class TestKpiWidth:
         assert "kpi_width_high" in _codes(rep)
         msg = _message(rep, "kpi_width_high")
         assert "220" in msg and "100 riaggregate" in msg
-        assert "61.800" in msg            # 390*120 + 150*100
+        assert "131.800" in msg           # 390*120 + 850*100 (cross-timeframe pairing on)
         assert "24.090" in msg            # 220*219/2
         finding = next(f for f in rep.findings if f.code == "kpi_width_high")
         assert finding.level == "WARN"
+
+    def test_estimate_without_cross_timeframe_pairing(self):
+        ctx = PipelineContext.from_frame(self._frame(120, 100), timeframe="1H")
+        rep = config_report(DiscoveryConfig(cross_timeframe_pairing=False), None, None, ctx=ctx)
+        assert "61.800" in _message(rep, "kpi_width_high")   # 390*120 + 150*100
 
     def test_threshold_is_configurable(self):
         ctx = PipelineContext.from_frame(self._frame(120, 100), timeframe="1H")
