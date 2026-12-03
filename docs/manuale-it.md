@@ -1283,9 +1283,22 @@ kpi = build_features(
   1/3/12, volatilità 12 su `close`, ~15 colonne per timeframe); per cambiarlo
   si passa `indicators=` (stesso formato di `config`). Regime, geometria della
   candela e lag non vengono calcolati sui timeframe superiori.
-- **Event Discovery**: le colonne riaggregate si accoppiano **solo dentro il
-  proprio timeframe** (per esempio `ratio_close_ema09_ema96_SUC4H`); il pairing
-  tra un timeframe e la base (`X` contro `X_SU…`) è fuori scope (#311).
+- **Event Discovery**: le colonne riaggregate si accoppiano **dentro il
+  proprio timeframe** (per esempio `ratio_close_ema09_ema96_SUC4H`: 4H contro
+  4H) e **con il timeframe base** (#311; i nomi contengono `_xtf` e il primo
+  operando è sempre la colonna base):
+  - stesso indicatore a qualsiasi periodo: `diffnorm`, più `ratio` sulle
+    grandezze positive (medie mobili, volatilità, Bollinger mid/width), per
+    esempio `ratio_close_ema25_ema25_xtf_SUC4H` (EMA 25 1H / EMA 25 4H) e
+    `diffnorm_close_rsi14_rsi14_xtf_SUC1D`;
+  - `close` base contro una media mobile riaggregata:
+    `spread_close_ema96_xtf_SUC1D` (prezzo sopra l'EMA 96 giornaliera);
+  - `close` base dentro le bande di Bollinger riaggregate:
+    `bb_pct_b_close_20_xtf_SUC4H`.
+
+  Due timeframe riaggregati non vengono mai accoppiati tra loro (4H contro
+  1D). Con gli indicatori di default si aggiungono ~80 feature derivate per
+  timeframe; `DiscoveryConfig(cross_timeframe_pairing=False)` le disattiva.
 - **Ricetta**: `minimal_kpi_recipe(candidate, multi_timeframe=cfg)` registra
   timeframe base, timeframe richiesti, modalità, soglia di completezza,
   indicatori e la **storia minima** necessaria (`min_history_days`, per esempio

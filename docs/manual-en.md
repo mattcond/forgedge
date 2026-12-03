@@ -1271,8 +1271,20 @@ kpi = build_features(
   change it. Regime, candle geometry and lags are not computed on higher
   timeframes.
 - **Event Discovery**: re-aggregated columns are paired **within their own
-  timeframe** only (e.g. `ratio_close_ema09_ema96_SUC4H`); pairing a timeframe
-  with the base (`X` vs `X_SU…`) is out of scope (#311).
+  timeframe** (e.g. `ratio_close_ema09_ema96_SUC4H`: 4H vs 4H) and **against
+  the base timeframe** (#311, names carry `_xtf`, base operand first):
+  - same indicator at any period: `diffnorm`, plus `ratio` on positive levels
+    (moving averages, volatility, Bollinger mid/width) —
+    `ratio_close_ema25_ema25_xtf_SUC4H` (1H EMA 25 / 4H EMA 25),
+    `diffnorm_close_rsi14_rsi14_xtf_SUC1D`;
+  - base `close` vs a re-aggregated moving average:
+    `spread_close_ema96_xtf_SUC1D` (price above the daily EMA 96);
+  - base `close` within the re-aggregated Bollinger bands:
+    `bb_pct_b_close_20_xtf_SUC4H`.
+
+  Two re-aggregated timeframes are never paired with each other (4H vs 1D).
+  With the default indicators this adds ~80 derived features per timeframe;
+  `DiscoveryConfig(cross_timeframe_pairing=False)` turns it off.
 - **Recipe**: `minimal_kpi_recipe(candidate, multi_timeframe=cfg)` records the
   base timeframe, timeframes, mode, completeness threshold, indicators and the
   **minimum history** needed (`min_history_days`, e.g. an EMA 200 on 1W ≈ 200

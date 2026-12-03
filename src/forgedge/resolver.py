@@ -1595,12 +1595,14 @@ def _check_split(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
             f"condividere un asse solo.")
 
 
-#: Raw M1 events per KPI column, measured on 1H crypto tables (#310): a base
+#: Raw M1 events per KPI column, measured on 1H tables (#310, #311): a base
 #: column feeds every same-family pairing and transform (~390 events on the
-#: default KPI Builder table), a re-aggregated column pairs only within its
-#: own timeframe (~150).  Order-of-magnitude estimates for the warning text.
+#: default KPI Builder table); a re-aggregated column pairs within its own
+#: timeframe (~150) and, with ``cross_timeframe_pairing``, against the base
+#: columns too (~850).  Order-of-magnitude estimates for the warning text.
 _EVENTS_PER_BASE_COLUMN = 390
 _EVENTS_PER_MTF_COLUMN = 150
+_EVENTS_PER_MTF_COLUMN_XTF = 850
 
 
 def _check_kpi_width(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
@@ -1612,7 +1614,10 @@ def _check_kpi_width(values: Dict[str, Any], ctx: PipelineContext) -> Optional[s
     n, n_mtf = int(ctx.n_kpi_columns), int(ctx.n_mtf_columns)
     if n <= limit:
         return None
-    est = _EVENTS_PER_BASE_COLUMN * (n - n_mtf) + _EVENTS_PER_MTF_COLUMN * n_mtf
+    xtf = _need(values, "event_discovery.cross_timeframe_pairing")
+    per_mtf = (_EVENTS_PER_MTF_COLUMN_XTF if xtf is None or bool(xtf[0])
+               else _EVENTS_PER_MTF_COLUMN)
+    est = _EVENTS_PER_BASE_COLUMN * (n - n_mtf) + per_mtf * n_mtf
     pairs = n * (n - 1) // 2
 
     def _it(x: int) -> str:
@@ -1625,8 +1630,11 @@ def _check_kpi_width(values: Dict[str, Any], ctx: PipelineContext) -> Optional[s
         f"~{_it(est)} eventi generati da M1 e {_it(pairs)} coppie di colonne "
         "candidate al pairing: tempo e memoria crescono di conseguenza "
         "(StepWiseDiscovery è già andato in OOM su tabelle larghe). Ridurre i "
-        "timeframe o gli indicatori (MultiTimeframeConfig.indicators), oppure "
-        "alzare la soglia se è voluto."
+        "timeframe o gli indicatori (MultiTimeframeConfig.indicators)"
+        + (", disattivare il pairing con la base "
+           "(DiscoveryConfig.cross_timeframe_pairing=False)"
+           if n_mtf and per_mtf == _EVENTS_PER_MTF_COLUMN_XTF else "")
+        + ", oppure alzare la soglia se è voluto."
     )
 
 
@@ -1821,7 +1829,8 @@ def _statistical_constraints() -> List[Constraint]:
                    free=("event_discovery.train_ratio", "alpha.train_ratio"),
                    check=_check_split),
         Constraint(code="kpi_width_high", level="WARN", stage=STRUCTURAL,
-                   free=("event_discovery.kpi_width_warn",),
+                   free=("event_discovery.kpi_width_warn",
+                         "event_discovery.cross_timeframe_pairing"),
                    check=_check_kpi_width),
         Constraint(code="registry_stricter_than_m3", level="WARN", stage=STATISTICAL,
                    free=("registry.cross_pf_threshold",

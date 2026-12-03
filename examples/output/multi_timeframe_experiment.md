@@ -63,3 +63,61 @@ check `kpi_width_high`. Sugli stessi run:
 | EURUSD | 212,4 s / 4.182 MB | 211,5 s / 4.153 MB | identici |
 
 Le differenze rientrano nella variabilità tra run.
+
+## 5. Pairing cross-timeframe (#311)
+
+**Data esecuzione:** 2026-12-03. Stessa configurazione delle sezioni 1–2 (MTF censurato
+`["4H", "1D"]`), con il pairing tra colonne base e colonne riaggregate attivo
+(`cross_timeframe_pairing=True`, il default). Le coppie generate sono:
+
+- stesso indicatore a qualsiasi periodo: `diffnorm`, più `ratio` sulle grandezze positive;
+- `close` base contro le medie riaggregate (`spread_pct`);
+- `close` base dentro le bande di Bollinger riaggregate (`bb_pct_b`).
+
+Le feature derivate passano da 749 a 911 (+162, 81 per timeframe). Le righe "MTF" sono i
+run della sezione 2.
+
+| Asset | KPI | Tempo (s) | Picco RAM (MB) | Eventi M1 | Gate M1 | Promossi M2 | Tradeable (MTF / xtf) | Sopravvissute 2026 (xtf) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| DOGEUSDC | MTF | 676 | 4.775 | 50.153 | 7.059 | 13.591 | 1.615 (275 / —) | 81 |
+| DOGEUSDC | MTF + xtf | 866 | 5.503 | 66.839 | 9.230 | 14.484 | 1.769 (903 / 755) | **146 (80)** |
+| ADAUSDC | MTF | 673 | 2.933 | 50.153 | 7.044 | 7.740 | 330 (24 / —) | 111 |
+| ADAUSDC | MTF + xtf | 883 | 4.408 | 66.839 | 9.201 | 8.561 | 411 (172 / 154) | 109 (20) |
+| EURUSD | MTF | 237 | 5.740 | 51.183 | 9.995 | 2.407 | 0 | 0 |
+| EURUSD | MTF + xtf | 366 | 9.368 | 67.869 | 13.369 | 4.295 | 0 | 0 |
+| BTCEUR | MTF | 86 | 3.051 | 50.874 | 7.906 | 932 | 0 | 0 |
+| BTCEUR | MTF + xtf | 131 | 5.005 | 67.560 | 10.006 | 1.345 | 0 | 0 |
+
+**Qualità dei sopravvissuti.** Tutti hanno eccesso positivo sul baseline *always-on*.
+
+- **DOGEUSDC.** Eccesso mediano: 1,10 % per le regole xtf contro 1,08 % per le altre. Le
+  80 regole xtf usano 26 feature cross-timeframe distinte; 66 sono `ratio` tra EMA 1H ed
+  EMA 4H/1D. La più frequente è `ratio_close_ema168_ema09_xtf_SUC4H` (19 regole), per
+  esempio `delta_ratio_close_ema168_ema09_xtf_SUC4H_12 < -0.0132 AND pr_ratio_high_ema03_ema168_168 > 0.994`
+  (PF episodio 2,29 su 24 episodi, eccesso +3,7 %).
+- **ADAUSDC.** Le 20 regole xtf, quasi tutte `ratio` EMA 1H / EMA 4H, hanno eccesso mediano
+  1,01 % contro 0,96 % delle altre. Il totale dei sopravvissuti non cambia (111→109).
+
+I due EDGE su DOGE usano `diffnorm_close_ret24_ret03_xtf_SUC1D`. In hold-out **non
+sopravvivono** (PF episodio 0,63 e 0,62).
+
+**Costo.** Circa +33 % di eventi M1 rispetto al solo MTF (≈ 850 eventi per colonna
+riaggregata invece di 150), tempo +28–55 % e RAM +15–63 %. Il caso peggiore è EURUSD:
+9,4 GB di picco con 4 worker. Sulle crypto questa volta il costo porta un guadagno
+misurabile su DOGE (sopravvissuti +80 %, tasso di sopravvivenza 5,0 % → 8,3 %). Su ADA
+cambia la composizione del pool ma non il risultato.
+
+**Lettura.** La famiglia che conta davvero è il confronto tra medie mobili 1H e 4H/1D
+(`ratio`). `spread`, `bb_pct_b` e `diffnorm` su rendimenti e RSI compaiono raramente tra i
+sopravvissuti. Le regole xtf su DOGE sono molto ripetitive (26 feature per 80 regole), per
+cui una parte dei nuovi sopravvissuti sono varianti della stessa idea. M4 o una
+deduplicazione le ridurrebbero. Il WARN `kpi_width_high` ora usa la stima a 850
+eventi per colonna riaggregata quando il pairing è attivo e suggerisce
+`cross_timeframe_pairing=False` tra le opzioni.
+
+### Confronto con main (senza multi-timeframe)
+
+| Asset | main: tempo / RAM | branch: tempo / RAM | Verdetti, regole, eventi M1 |
+|---|---|---|---|
+| BTCEUR | 86,2 s / 2.533 MB | 88,9 s / 2.538 MB | identici |
+| EURUSD | 234,8 s / 4.736 MB | 228,1 s / 4.203 MB | identici |

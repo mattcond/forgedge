@@ -59,6 +59,13 @@ _LAG_CROSS_TRANSFORMS: frozenset[str] = frozenset({"identity"})
 _INDICATOR_LAG_CROSS_DEFAULT_LAGS: tuple[int, ...] = (1, 3)
 _PRICE_SCALE_FAMILIES: frozenset[str] = frozenset({"ema", "sma", "wma", "hma", "trima"})
 
+#: Families whose values are a positive level, where base / re-aggregated is a
+#: meaningful ratio (#311).  Oscillators and returns get ``diffnorm`` only.
+_CROSS_TF_LEVEL_FAMILIES: frozenset[str] = frozenset({
+    "ema", "sma", "wma", "hma", "trima", "dema", "tema",
+    "volatility", "atr", "natr", "volume_ma", "bollinger",
+})
+
 
 # ---------------------------------------------------------------------------
 # Feature name parsing
@@ -309,6 +316,7 @@ class FeatureGenerator:
         df: pd.DataFrame,
         classifications: dict[str, ColumnClassification],
         indicator_lag_cross_lags: Optional[tuple[int, ...]] = None,
+        cross_timeframe_pairing: bool = True,
     ) -> tuple[pd.DataFrame, dict[str, DerivedFeature]]:
         """Build the extended feature catalog and return it alongside metadata.
 
@@ -335,6 +343,11 @@ class FeatureGenerator:
             uses ``_INDICATOR_LAG_CROSS_DEFAULT_LAGS`` (``(1, 3)``); pass an
             empty tuple to disable this family entirely.  See
             ``DiscoveryConfig.indicator_lag_cross_lags``.
+        cross_timeframe_pairing : bool
+            Pair base-timeframe columns with re-aggregated ones (#311, see
+            ``_generate_cross_timeframe``).  A no-op when the table has no
+            ``*_SUC<TF>`` / ``*_SUR<TF>`` column.  See
+            ``DiscoveryConfig.cross_timeframe_pairing``.
 
         Returns
         -------
@@ -394,6 +407,10 @@ class FeatureGenerator:
         # Higher-timeframe columns (``*_SUC<TF>`` / ``*_SUR<TF>``, #310): the
         # same-timeframe families above, run within each timeframe only.
         extended = self._generate_higher_timeframes(df, continuous, extended, meta)
+
+        # Base timeframe vs re-aggregated timeframe (#311).
+        if cross_timeframe_pairing:
+            extended = self._generate_cross_timeframe(df, continuous, extended, meta)
 
         return extended, meta
 
@@ -464,6 +481,128 @@ class FeatureGenerator:
         if new_cols:
             extended = pd.concat([extended, pd.DataFrame(new_cols, index=extended.index)], axis=1)
         return extended
+
+    # ------------------------------------------------------------------
+    # Cross-timeframe pairs (#311)
+    # ------------------------------------------------------------------
+
+    def _generate_cross_timeframe(
+        self,
+        df: pd.DataFrame,
+        continuous: dict,
+        extended: pd.DataFrame,
+        meta: dict,
+    ) -> pd.DataFrame:
+        """Pair each base-timeframe column with the re-aggregated ones.
+
+        Always *base* against *one* higher timeframe — never two re-aggregated
+        timeframes against each other (phase 1 of #311).  Per ``_SU<mode><TF>``
+        suffix, three kinds of pair:
+
+        **Same indicator, any period** — base and re-aggregated columns sharing
+        ``(base, indicator)`` (``close_ema_25`` vs ``close_ema_25_SUC4H``, and
+        ``close_ema_09`` vs ``close_ema_96_SUC4H``).  ``diffnorm`` always;
+        ``ratio`` as well when the quantity is a positive level (moving
+        averages, volatility, ATR, Bollinger mid/width) — on oscillators and
+        returns a ratio is meaningless (the denominator crosses or nears 0).
+        Bollinger lower/upper are left to the band position below.
+
+        **Price vs re-aggregated moving average** — ``spread_pct`` of the base
+        ``close`` against each re-aggregated close MA and Bollinger mid
+        ("price above the daily EMA-96").
+
+        **Price within re-aggregated bands** — ``bb_pct_b`` of the base
+        ``close`` within the re-aggregated Bollinger lower/upper pair.
+
+        Names carry ``_xtf`` before the suffix so they never collide with the
+        same-timeframe derivations of ``_generate_higher_timeframes``
+        (``ratio_close_ema09_ema96_SUC4H`` is 4H vs 4H,
+        ``ratio_close_ema09_ema96_xtf_SUC4H`` is 1H vs 4H); the first operand
+        is always the base-timeframe column.  Every operand is an existing KPI
+        column and the operations are point-wise, so a pair is as free of
+        look-ahead as its sources, and ``EventCandidate.apply`` rebuilds it
+        from ``source_cols`` like any other ratio / spread / diffnorm /
+        bb_pct_b feature.
+        """
+        from collections import defaultdict
+
+        mtf: dict = defaultdict(list)
+        base_parsed: dict = {}
+        for col in continuous:
+            m = _MTF_SUFFIX_RE.match(col)
+            if m is None:
+                pf = parse_feature(col)
+                if pf is not None:
+                    base_parsed[col] = pf
+            else:
+                pf = parse_feature(m.group("stem"))
+                if pf is not None:
+                    mtf[m.group("suffix")].append((col, pf))
+        if not mtf:
+            return extended
+
+        def _period(pf: ParsedFeature) -> int:
+            return pf.params[0] if pf.params else 0
+
+        def _pairable(pf: ParsedFeature) -> bool:
+            if pf.family in ("rolling_min", "rolling_max", "price", "volume"):
+                return False
+            return not (pf.family == "bollinger" and pf.indicator in ("bb_lower", "bb_upper"))
+
+        base_groups: dict = defaultdict(list)
+        for col, pf in base_parsed.items():
+            if _pairable(pf):
+                base_groups[(pf.base, pf.indicator)].append(col)
+        for cols in base_groups.values():
+            cols.sort(key=lambda c: _period(base_parsed[c]))
+        close = "close" if "close" in df.columns else None
+
+        new_cols: dict = {}
+
+        def _add(name, series, operation, sources, arity=2, params=None):
+            if name in extended.columns or name in new_cols:
+                return
+            new_cols[name] = series
+            meta[name] = DerivedFeature(
+                col=name, series=series, is_scale_free=True, arity=arity,
+                operation=operation, source_cols=list(sources), params=params or {},
+            )
+
+        for suffix in sorted(mtf):
+            tag = f"_xtf{suffix}"
+            bands: dict = {}
+            for col_t, pf_t in sorted(mtf[suffix], key=lambda x: x[0]):
+                p_t = _period(pf_t)
+                if pf_t.family == "bollinger" and pf_t.indicator in ("bb_lower", "bb_upper"):
+                    bands.setdefault((pf_t.base, p_t), {})[pf_t.indicator] = col_t
+                    continue
+                if not _pairable(pf_t):
+                    continue
+                level = pf_t.family in _CROSS_TF_LEVEL_FAMILIES
+                for col_b in base_groups.get((pf_t.base, pf_t.indicator), ()):
+                    p_b = _period(base_parsed[col_b])
+                    stem = f"{pf_t.base}_{pf_t.indicator}{p_b:02d}_{pf_t.indicator}{p_t:02d}{tag}"
+                    if level:
+                        _add(f"ratio_{stem}", _safe_ratio(df[col_b], df[col_t]),
+                             "ratio", (col_b, col_t))
+                    dn, std = _safe_diff_norm(df[col_b], df[col_t])
+                    _add(f"diffnorm_{stem}", dn, "diff_norm", (col_b, col_t),
+                         params={"diffnorm_std": std})
+                # Price vs the re-aggregated moving average / Bollinger mid.
+                if close is not None and pf_t.base == "close" and (
+                        pf_t.family in _PRICE_SCALE_FAMILIES or pf_t.indicator == "bb_mid"):
+                    _add(f"spread_close_{pf_t.indicator}{p_t:02d}{tag}",
+                         _safe_spread_pct(df[close], df[col_t]), "spread_pct", (close, col_t))
+            # Price within the re-aggregated Bollinger bands.
+            if close is not None:
+                for (base, p_t), lu in sorted(bands.items()):
+                    if base != "close" or len(lu) != 2:
+                        continue
+                    _add(f"bb_pct_b_close_{p_t:02d}{tag}",
+                         _safe_position(df[close], df[lu["bb_lower"]], df[lu["bb_upper"]]),
+                         "position", (close, lu["bb_lower"], lu["bb_upper"]), arity=3)
+
+        return _flush_new_columns(extended, new_cols)
 
     # ------------------------------------------------------------------
     # Arity 2
