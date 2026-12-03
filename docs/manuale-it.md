@@ -1631,6 +1631,8 @@ Parametri di composizione propri di `forge()` (non campi di `DiscoveryConfig` �
 | `adjacency` | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | con quali gradi può accoppiarsi un grado radice — simmetrico |
 | `per_stratum_pair_cap` | `100` | rappresentazione minima garantita per strato di grado (round-robin, non un tetto rigido) |
 | `per_stratum_triple_cap` | `50` | idem, per le triple |
+| `exhaustive_grades` | `{"A", "B"}` | gli strati fatti solo di questi gradi usano `exhaustive_safety_cap` al posto dei due cap sopra |
+| `exhaustive_safety_cap` | `20000` | cap di coppie (e triple) degli strati A/B; su crypto 1H `B×B` ammette 10^4–10^5 coppie e produce la maggior parte delle regole sopravvissute, quindi è vincolante — ~4–5 min ogni 10.000 composti in più con `n_jobs=4` |
 | `include_singles_in_pass2` | `True` | raggruppa i candidati 1D originali insieme a quelli composti per la seconda passata |
 | `max_constituent_jaccard` | `None` | inoltrato a `ANDComposer.compose()` — rifiuta una coppia i cui costituenti si sovrappongono troppo |
 
