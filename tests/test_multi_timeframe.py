@@ -312,7 +312,8 @@ def test_feature_generator_same_timeframe_only():
     c = _candles(n=24 * 60, gaps=False)
     kpi = _build(c, MultiTimeframeConfig("1H", ["4H", "1D"])).drop(columns=["ts"])
     ext, meta = FeatureGenerator().generate(kpi, TypeClassifier().fit(kpi))
-    derived = [m for m in meta if m not in kpi.columns and split_mtf_suffix(m)]
+    # ``_xtf`` names are the cross-timeframe pairs of #311 (tests/test_cross_timeframe.py).
+    derived = [m for m in meta if m not in kpi.columns and split_mtf_suffix(m) and "_xtf_" not in m]
     assert "ratio_close_ema09_ema96_SUC4H" in derived
     assert "ratio_close_ema09_ema96_SUC1D" in derived
     for name in derived:

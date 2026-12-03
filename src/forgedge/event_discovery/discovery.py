@@ -202,6 +202,15 @@ class DiscoveryConfig:
         nothing is capped.  Default ``200``: the default KPI Builder table
         (~120 numeric columns) plus five higher timeframes with the reduced
         indicator set stays below it.
+    cross_timeframe_pairing : bool
+        Pair base-timeframe KPI columns with the re-aggregated higher-timeframe
+        ones (#311): same indicator at any period (``diffnorm``, plus ``ratio``
+        on positive levels), base ``close`` vs re-aggregated moving averages
+        (``spread_pct``) and within re-aggregated Bollinger bands
+        (``bb_pct_b``).  Never two re-aggregated timeframes against each
+        other.  Default ``True``; a no-op on a table without ``*_SUC<TF>`` /
+        ``*_SUR<TF>`` columns.  ``False`` keeps only the same-timeframe
+        derivations of #310.
     """
 
     gate_params: GateParams = field(default_factory=GateParams)
@@ -216,6 +225,7 @@ class DiscoveryConfig:
     indicator_lag_cross_lags: tuple[int, ...] = (1, 3)
     retain_raw_events: bool = False
     kpi_width_warn: int = 200
+    cross_timeframe_pairing: bool = True
 
 
 class EventDiscovery:
@@ -361,6 +371,7 @@ class EventDiscovery:
         extended_df, derived_meta = fg.generate(
             self.df, classifications,
             indicator_lag_cross_lags=cfg.indicator_lag_cross_lags,
+            cross_timeframe_pairing=cfg.cross_timeframe_pairing,
         )
         extended_df.index = self.df.index
         self.df = extended_df
