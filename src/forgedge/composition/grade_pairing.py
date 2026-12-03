@@ -60,6 +60,10 @@ D — ``D_same`` alone was 97.6% of the admissible pair space measured on
 DAAX) get ``per_stratum_pair_cap``/``per_stratum_triple_cap`` as before, now
 combined with the feature-pair stratification above.
 
+That "far fewer than the cap" held on DAAX but not on 1H crypto tables: there
+``B`` is ~20 % of the graded pool and ``B_same`` admits 10^4–10^5 pairs, so
+``exhaustive_safety_cap`` is what actually bounds it (see that field).
+
 See ``docs/analysis/exhaustive_and_composition_coverage_proposal.md`` for
 the full empirical writeup this design is based on.
 """
@@ -126,17 +130,20 @@ class GradePairingConfig:
         A stratum whose grade set is a subset of this (default ``{"A",
         "B"}``) is composed without a pair/triple cap (bounded only by
         ``exhaustive_safety_cap``, never by ``per_stratum_pair_cap``) — see
-        the module docstring for why this is safe in practice: these grades
-        are rare by construction, so the natural pair count already sits
-        far below any reasonable cap.
+        the module docstring.  On large 1H pools ``B_same`` can exceed
+        that bound, which then samples it with the same feature-pair
+        stratification as the capped strata.
     exhaustive_safety_cap : int
-        Defensive upper bound applied to a stratum in ``exhaustive_grades``
-        instead of ``per_stratum_pair_cap``/``per_stratum_triple_cap`` — not
-        expected to bind given how grades are distributed in practice, but
-        guards against a pathological input (e.g. a mis-tuned promotion
-        threshold that makes ``A``/``B`` common) silently reproducing the
-        same uncapped-materialization cost this design otherwise avoids.
-        Default ``5000``.
+        Upper bound applied to a stratum in ``exhaustive_grades`` instead of
+        ``per_stratum_pair_cap``/``per_stratum_triple_cap``.  On 1H crypto
+        tables (~6,000 graded singles) ``B`` is not rare: ``B_same`` admits
+        12,769 gate-passing pairs on ADAUSDC and 241,040 on DOGEUSDC, and
+        that stratum yields most of the rules surviving a held-out year — so
+        this cap does bind, and its value is a cost/coverage trade-off: each
+        extra 10,000 composed candidates costs roughly 4–5 minutes of Alpha /
+        Rule Discovery at ``n_jobs=4`` and a few hundred MB.  Default
+        ``20000`` (was ``5000``; see
+        ``examples/output/and_composer_cap_experiment.md``).
     """
 
     max_components: int = 2
@@ -148,7 +155,7 @@ class GradePairingConfig:
     include_singles_in_pass2: bool = True
     max_constituent_jaccard: Optional[float] = None
     exhaustive_grades: FrozenSet[str] = field(default_factory=lambda: frozenset({"A", "B"}))
-    exhaustive_safety_cap: int = 5000
+    exhaustive_safety_cap: int = 20000
 
 
 def _enumerate_strata(

@@ -1612,6 +1612,8 @@ Every module accepts a dataclass carrying its knobs. This section covers the one
 | `adjacency` | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | which grades a root grade may pair with — symmetric |
 | `per_stratum_pair_cap` | `100` | guaranteed minimum representation per grade stratum (round-robin, not a hard ceiling) |
 | `per_stratum_triple_cap` | `50` | same, for triples |
+| `exhaustive_grades` | `{"A", "B"}` | strata made only of these grades use `exhaustive_safety_cap` instead of the two caps above |
+| `exhaustive_safety_cap` | `20000` | pair (and triple) cap of the A/B strata; on 1H crypto `B×B` admits 10^4–10^5 pairs and yields most surviving rules, so it binds — ~4–5 min per extra 10,000 composed at `n_jobs=4` |
 | `include_singles_in_pass2` | `True` | pool the original 1D candidates alongside composed ones for pass 2 |
 | `max_constituent_jaccard` | `None` | forwarded to `ANDComposer.compose()` — reject a pair whose constituents overlap too much |
 

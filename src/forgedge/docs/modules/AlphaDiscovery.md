@@ -1185,8 +1185,8 @@ rischio di collasso della diversità (16% contro 49% di copertura di coppie
 di feature distinte misurata) se un ranking per merito avesse sostituito lo
 shuffle. La correzione ora esegue **una chiamata `ANDComposer.compose()`
 indipendente per ogni strato di grado**, ciascuna con il proprio budget
-(senza tetto, salvo un cap di sicurezza difensivo, per gli strati radicati
-solo sui gradi rari A/B; `per_stratum_pair_cap` per tutti gli altri), e
+(limitato solo da `exhaustive_safety_cap`, default 20.000, per gli strati
+radicati solo sui gradi A/B — su crypto 1H `B×B` lo raggiunge; `per_stratum_pair_cap` per tutti gli altri), e
 ordina il pool di candidati per una chiave canonica prima di processarlo,
 rimuovendo del tutto la dipendenza dall'ordine cross-processo. Per
 `max_components=3`, il pool di uno strato same-grade viene esteso a
