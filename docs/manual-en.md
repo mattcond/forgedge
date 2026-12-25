@@ -2,7 +2,7 @@
 
 *A complete, practical guide to the FORGE (Feature-Oriented Rule Generation Engine) Python library.*
 
-Version covered: `forgedge==0.4.0`. Every code example in this manual was executed against the actual library in this repository; every number quoted from a run is a real, verified value, not an invented illustration. Where the manual states something the authors themselves documented (as opposed to something inferred from reading the code), it says so explicitly.
+Version covered: `forgedge==0.4.1`. Every code example in this manual was executed against the actual library in this repository; every number quoted from a run is a real, verified value, not an invented illustration. Where the manual states something the authors themselves documented (as opposed to something inferred from reading the code), it says so explicitly.
 
 ---
 
@@ -189,7 +189,7 @@ pip install pyarrow
 
 ```python
 import forgedge
-print(forgedge.__version__)   # "0.4.0" at the time of writing
+print(forgedge.__version__)   # "0.4.1" at the time of writing
 ```
 
 ---
@@ -2458,7 +2458,7 @@ Each entry: symptom → likely cause → how to confirm → fix → how to preve
 
 ### "Two identical `forge()` runs on identical data promote a slightly different number of contracts, or pick a different rule as best"
 
-- **Affected versions:** up to and including 0.4.0; fixed by #323. Check `forgedge.__version__`.
+- **Affected versions:** up to and including 0.4.1; fixed by #323. Check `forgedge.__version__`.
 - **Cause:** `feature_generator.py` and the grade-guided composer iterated `set()`s of strings, whose order depends on Python's per-process string hash randomization (`PYTHONHASHSEED`). That order decided `event_id`s and which composed pairs survived a cap (850/851/855 promoted across repeated runs on the same dataset).
 - **Fix:** upgrade. On an affected version, set `PYTHONHASHSEED=0` in the environment *before* starting Python — setting it via `os.environ` in a running process has no effect.
 - **Now:** same data, configuration and version give the same candidates, `event_id`s, verdicts and rules in every process. The first run after upgrading may differ once from an older one, even pinned to `PYTHONHASHSEED=0`.
@@ -2505,7 +2505,7 @@ Split by data type, because the two halves of this question have different answe
 Because it's hourly-calibrated by design, and `forge()` (not `AlphaConfig` itself) substitutes a daily-calibrated grid for you automatically when `timeframe` is a day or slower (§7, §9, §14). Constructing `AlphaDiscovery` directly bypasses that substitution.
 
 **Is the output of `forge()` deterministic?**
-Given the same input DataFrame, configuration and version, yes, including across separate Python processes, whatever `PYTHONHASHSEED` is (versions up to 0.4.0 depended on it, see §21) — there's no randomness in Event/Alpha/Rule Discovery's own logic. `RotationCalibrator` (not the default `FastRotationNull`, which is exact/exhaustive) uses a seeded RNG (`RotationConfig.seed`, default `20260624`) for its sampled draws, so it too is reproducible given the same seed.
+Given the same input DataFrame, configuration and version, yes, including across separate Python processes, whatever `PYTHONHASHSEED` is (versions up to 0.4.1 depended on it, see §21) — there's no randomness in Event/Alpha/Rule Discovery's own logic. `RotationCalibrator` (not the default `FastRotationNull`, which is exact/exhaustive) uses a seeded RNG (`RotationConfig.seed`, default `20260624`) for its sampled draws, so it too is reproducible given the same seed.
 
 **Does `forgedge` persist anything between runs?**
 No — explicitly and by design (§14's anti-goals, §19). Every `forge()` call is a pure function of its input; persistence is entirely your application's responsibility.

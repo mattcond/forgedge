@@ -1,6 +1,6 @@
 """forgedge — Feature-Oriented Rule Generation Engine."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from .alpha_discovery import (
     AlphaConfig,
