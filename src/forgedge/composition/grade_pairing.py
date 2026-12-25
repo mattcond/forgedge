@@ -95,11 +95,9 @@ class GradePairingConfig:
     ----------
     max_components : int
         ``2`` (default) composes pairs only; ``3`` also composes triples
-        (issue #254 Phase 4) — a triple's third component is constrained by
-        the seed pair's own *root* grade (the better, alphabetically-first
-        of the two — A<B<C<D), via the same adjacency relation that governs
-        pairs, not merely by structural admissibility. Passed straight
-        through to ``ANDComposer.compose()``.
+        (issue #254 Phase 4) — a triple is composed only if each of its
+        three pairs is allowed by ``adjacency`` (issue #326). Passed
+        straight through to ``ANDComposer.compose()``.
     adjacency : dict[str, tuple[str, ...]]
         For each root grade, which grades (including itself) it may pair
         with. Default ``{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}`` —
@@ -116,8 +114,9 @@ class GradePairingConfig:
         (~10 s for the 42 million D-D pairs of a daily BTCEUR table) but not
         memory: they are read in windows, never listed at once (issue #327).
 
-        Governs pairs only: a triple's third component may always carry the
-        seed pair's root grade, listed in its own row or not.
+        Triples follow from pairs (issue #326): all three must be allowed.
+        The default therefore composes C-C-D but not C-D-D, which contains a
+        D-D pair.
     per_stratum_pair_cap : int
         Maximum pairs composed from a single grade stratum (e.g. ``B_C``),
         applied independently per stratum — a stratum's budget is never
@@ -171,6 +170,12 @@ class GradePairingConfig:
     exhaustive_safety_cap: int = 20000
 
 
+def _pair_allowed(config: "GradePairingConfig", g1: str, g2: str) -> bool:
+    """May grades ``g1`` and ``g2`` be composed together?  True when either
+    lists the other in its ``config.adjacency`` row."""
+    return g2 in config.adjacency.get(g1, ()) or g1 in config.adjacency.get(g2, ())
+
+
 def _enumerate_strata(
     config: GradePairingConfig, grades_present: set,
 ) -> List[Tuple[str, FrozenSet[str]]]:
@@ -187,11 +192,11 @@ def _enumerate_strata(
     strata: List[Tuple[str, FrozenSet[str]]] = []
     presents = sorted(grades_present)
     for g in presents:
-        if g in config.adjacency.get(g, ()):
+        if _pair_allowed(config, g, g):
             strata.append((f"{g}_same", frozenset({g})))
     for i, g1 in enumerate(presents):
         for g2 in presents[i + 1:]:
-            if g2 in config.adjacency.get(g1, ()) or g1 in config.adjacency.get(g2, ()):
+            if _pair_allowed(config, g1, g2):
                 strata.append((f"{g1}_{g2}", frozenset({g1, g2})))
     return strata
 
@@ -219,21 +224,21 @@ def _describe_strata(
     return msg
 
 
-def _stratum_root(grades: FrozenSet[str]) -> str:
-    """The stratum's root grade: the single grade itself for a same-grade
-    stratum, otherwise the alphabetically-first (better) of the two."""
-    return min(grades)
+def _third_grades(
+    config: "GradePairingConfig", grades: FrozenSet[str], grades_present: set,
+) -> FrozenSet[str]:
+    """Grades a triple's third component may have, given the grades of its
+    seed pair: those allowed with *both* of them (issue #326), so that all
+    three pairs of a composed triple are allowed ones.
 
-
-def _reachable_from_root(config: "GradePairingConfig", root: str) -> FrozenSet[str]:
-    """Grades a triple's third component may have, given the seed pair's
-    root grade: the root itself, plus whatever ``config.adjacency`` lists
-    under it. Forward-only (does not also admit a grade whose *own* entry
-    happens to list ``root`` as a partner) — the same relation
-    ``_enumerate_strata`` already uses to decide which adjacent-grade
-    strata exist, applied to a single grade instead of a pair.
+    Only grades not better than the pair's worse one are listed: the pool is
+    ordered by grade and ``ANDComposer`` takes the third component after both
+    seeds, so a triple is always seeded on its two best-graded components.
     """
-    return frozenset({root, *config.adjacency.get(root, ())})
+    return frozenset(
+        g for g in grades_present
+        if g >= max(grades) and all(_pair_allowed(config, g, other) for other in grades)
+    )
 
 
 def grade_guided_compose(
@@ -261,7 +266,7 @@ def grade_guided_compose(
     round-robin-over-concatenation fix issue #230 made for the raw pair
     index shuffle, applied one level up. At ``max_components >= 3`` each
     stratum's own call also gets a ``triple_third_filter`` constraining the
-    third component by the stratum's root grade (Phase 4, #254).
+    third component to grades allowed with both seeds (#254 Phase 4, #326).
 
     A stratum whose grades are all in ``config.exhaustive_grades`` (default
     ``{"A", "B"}``) is composed without ``per_stratum_pair_cap`` /
@@ -330,19 +335,21 @@ def grade_guided_compose(
 
     composed: List[RawEvent] = []
     for stratum_key, grades in _enumerate_strata(config, set(by_grade)):
-        root = _stratum_root(grades)
-        # The pool a triple's third component is drawn from must extend
-        # beyond this stratum's own two grades whenever the root's adjacency
-        # reaches further (e.g. "A_same" has grades={"A"} but a third
-        # component graded "B" is still admissible, since ANDComposer's
-        # triple search only ever looks within the *same* pool array passed
-        # to this compose() call -- see and_composer.py's valid_k lookup).
+        # ANDComposer looks for a triple's third component only within the
+        # pool passed to this call, so the pool must extend beyond the
+        # stratum's own grades to every grade a third may have (e.g.
+        # "A_same" has grades={"A"}, but A-A-B is allowed).
         # Pair formation itself stays restricted to `grades` via
         # pair_strata below, so this extension never lets a
         # mismatched pair (e.g. A-B) slip into the "A_same" stratum's own
         # pair output.
-        pool_grades = grades | _reachable_from_root(config, root) if config.max_components >= 3 else grades
-        # Sorted: a set of strings iterates in a per-process order (#323).
+        third_grades = (
+            _third_grades(config, grades, set(by_grade))
+            if config.max_components >= 3 else frozenset()
+        )
+        pool_grades = grades | third_grades
+        # Sorted: a set of strings iterates in a per-process order (#323), and
+        # _third_grades relies on the pool being ordered by grade.
         pool = [r for g in sorted(pool_grades) for r in by_grade[g]]
         if len(pool) < 2:
             continue
@@ -366,32 +373,28 @@ def grade_guided_compose(
             )
 
         def triple_third_filter(
-            a: RawEvent, b: RawEvent, c: RawEvent, _root: str = root,
+            a: RawEvent, b: RawEvent, c: RawEvent, _allowed: FrozenSet[str] = third_grades,
         ) -> bool:
-            # The seed pair (a, b) already matched this stratum's grades via
-            # pair_strata, so the root computed above applies.
-            g3 = grade_of.get(id(c))
-            return g3 is not None and g3 in _reachable_from_root(config, _root)
+            # The seed pair (a, b) already matches this stratum's grades.
+            return grade_of[id(c)] in _allowed
 
         composer = ANDComposer(gate)
         composed.extend(composer.compose(
-            pool, timestamps, max_components=config.max_components,
+            pool, timestamps,
+            # No grade can complete this stratum's pairs: skip the triple search.
+            max_components=config.max_components if third_grades else min(config.max_components, 2),
             gate=gate,
             pool_selector=lambda p: p,
             pair_strata_fn=pair_strata,
             max_pairs=pair_cap,
             max_triples=triple_cap,
-            triple_third_filter=triple_third_filter if config.max_components >= 3 else None,
+            triple_third_filter=triple_third_filter if third_grades else None,
             max_constituent_jaccard=config.max_constituent_jaccard,
         ))
 
-    # Extending a same-grade stratum's pool to reach third components (above)
-    # means the same logical triple can, in principle, be independently
-    # discovered from two different stratum calls (e.g. an "A,A,B" triple
-    # from both "A_same" seeded on the A-A pair, and "A_B" seeded on an A-B
-    # pair with the second A as third) -- dedupe by constituent set, not by
-    # expression string, since join order (and therefore the string) depends
-    # on which call found it first.
+    # Safety net: a triple belongs to the one stratum of its two best-graded
+    # components, so strata do not overlap; still, never return the same
+    # constituent set twice (e.g. two input candidates with one expression).
     seen: set = set()
     deduped: List[RawEvent] = []
     for ev in composed:

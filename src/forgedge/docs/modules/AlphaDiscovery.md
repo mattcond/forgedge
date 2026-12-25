@@ -1159,10 +1159,9 @@ Stesso grado per primo (`A_same`, `B_same`, ...), poi grado adiacente via
 uno schema radice+partner (default `A<->{A,B}`, `B<->{B,C}`, `C<->{C,D}` —
 `D` non è mai radice, raggiunto solo come partner di `C`). `X_same` si compone
 solo se `X` compare nella propria riga di `adjacency`: `D_same` è quindi spento
-di default e si riattiva con `"D": ("D",)` (issue #325). Il terzo
-componente di una tripla è vincolato dal grado *radice* della coppia seme
-(il migliore, alfabeticamente, dei due), via la stessa relazione di
-adiacenza. `per_stratum_pair_cap`/`per_stratum_triple_cap` garantiscono a
+di default e si riattiva con `"D": ("D",)` (issue #325). Una tripla
+si compone solo se tutte e tre le sue coppie sono ammesse da `adjacency`
+(issue #326). `per_stratum_pair_cap`/`per_stratum_triple_cap` garantiscono a
 ogni strato di grado presente nel pool una rappresentazione minima,
 interlacciata round-robin — non un tetto rigido — così la sola coppia di
 uno strato piccolo non viene scavalcata da uno strato molto più grande
@@ -1191,8 +1190,8 @@ indipendente per ogni strato di grado**, ciascuna con il proprio budget
 radicati solo sui gradi A/B — su crypto 1H `B×B` lo raggiunge; `per_stratum_pair_cap` per tutti gli altri), e
 ordina il pool di candidati per una chiave canonica prima di processarlo,
 rimuovendo del tutto la dipendenza dall'ordine cross-processo. Per
-`max_components=3`, il pool di uno strato same-grade viene esteso a
-includere anche il grado adiacente della radice (necessario perché la
+`max_components=3`, il pool di uno strato viene esteso ai gradi ammessi
+come terzo componente (necessario perché la
 ricerca del terzo componente di `ANDComposer` guarda solo dentro il pool
 passato a quella chiamata), con un passaggio finale di deduplicazione a
 guardia della possibilità che la stessa tripla venga trovata

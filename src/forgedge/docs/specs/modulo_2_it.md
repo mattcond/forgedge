@@ -446,9 +446,9 @@ schema radice+partner letto da `GradePairingConfig.adjacency` (default
 `A<->{A,B}`, `B<->{B,C}`, `C<->{C,D}` — `D` non è mai radice, viene
 raggiunto solo come partner di `C`). Una coppia dello stesso grado `X`-`X` si
 compone solo se `X` compare nella propria riga: le `D`-`D` sono quindi spente di
-default (si riattivano con `"D": ("D",)`). Il terzo componente di una tripla è
-vincolato dal grado *radice* della coppia seme (il migliore, in ordine
-alfabetico, dei due), via la stessa relazione di adiacenza.
+default (si riattivano con `"D": ("D",)`). Una tripla si compone solo
+se tutte e tre le sue coppie sono ammesse (issue #326): di default `C`-`C`-`D`
+lo è, `C`-`D`-`D` no.
 `per_stratum_pair_cap`/`per_stratum_triple_cap` garantiscono a ogni strato
 di grado una rappresentazione minima, interlacciata round-robin invece che
 concatenata-e-poi-troncata — la correzione per il bug di sotto-campionamento

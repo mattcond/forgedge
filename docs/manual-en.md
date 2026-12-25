@@ -1608,7 +1608,7 @@ Every module accepts a dataclass carrying its knobs. This section covers the one
 
 | Field | Default | Meaning |
 |---|---|---|
-| `max_components` | `2` | `3` also composes triples (#254 Phase 4) |
+| `max_components` | `2` | `3` also composes triples (#254 Phase 4); all three pairs of a triple must be allowed by `adjacency` |
 | `adjacency` | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | which grades a root grade may pair with — symmetric. Same-grade pairs too: `X`-`X` is composed only if `X` is in its own row, so no D-D by default (add `"D": ("D",)` to compose them) |
 | `per_stratum_pair_cap` | `100` | guaranteed minimum representation per grade stratum (round-robin, not a hard ceiling) |
 | `per_stratum_triple_cap` | `50` | same, for triples |
