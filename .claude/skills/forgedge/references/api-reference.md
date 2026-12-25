@@ -784,8 +784,8 @@ Phase 8** (`docs/analysis/exhaustive_and_composition_coverage_proposal.md`):
 the original implementation made one `compose()` call across the whole
 graded pool with a shared `n_strata x per_stratum_pair_cap` budget, which
 measured both cross-process non-determinism (the incoming pool order
-depends on `FeatureGenerator`'s hash-seed-randomized `set()` iteration —
-pitfall #24 — and `ANDComposer`'s own fixed-seed shuffle only reproduces
+depended on `FeatureGenerator`'s hash-seed-randomized `set()` iteration —
+pitfall #24, fixed by #323 — and `ANDComposer`'s own fixed-seed shuffle only reproduces
 given a fixed pool order) and severe pair-space under-coverage (~0.01%,
 16% vs. 49% distinct feature-pair coverage). Now each grade stratum gets
 its **own independent** `ANDComposer.compose()` call with its own budget

@@ -306,21 +306,16 @@ document the registry holds."
 
 ## A seventh pattern, already measured elsewhere in this repository
 
-**Two identical `forge()` runs, same code, same data, promote a different
-number of contracts — silently, no exception.** This isn't reproduced fresh
-in `how_not_to_use_repro.py` (it requires comparing two separate *process*
-invocations, not two calls inside one script, and a full-size search
-surface to make the effect visible) but it is the same category of
-misuse-without-exception as the six above, and it's already been measured
-on this exact codebase: `feature_generator.py` iterates `set()`
-intersections whose order depends on Python's per-process string hash
-randomization (`PYTHONHASHSEED` unset by default), which propagates to
-which candidate survives a pool-truncating cap — verified empirically at
+**Up to version 0.4.0: two identical `forge()` runs, same code, same data,
+promote a different number of contracts — silently, no exception.** Fixed by
+#323: later versions give the same result in every process. On an affected
+version, `set()`s of strings were iterated in an order that depends on
+Python's per-process string hash randomization (`PYTHONHASHSEED`), which
+propagated to which candidate survived a pool-truncating cap — measured at
 850/851/855 promoted contracts across repeated runs on the same full-history
-dataset (`docs/manual-en.md` §21). Treating an unpinned `forge()` result as
-bit-for-bit reproducible across process restarts (for a CI regression test
-or an audit trail) is the misuse; the fix is `PYTHONHASHSEED` pinned before
-the interpreter starts (see the manual entry for the exact re-exec pattern).
+dataset. Treating such a result as bit-for-bit reproducible (for a CI
+regression test or an audit trail) is the misuse; either upgrade, or pin
+`PYTHONHASHSEED` before the interpreter starts (`docs/manual-en.md` §21).
 
 ---
 
@@ -334,7 +329,7 @@ the interpreter starts (see the manual entry for the exact re-exec pattern).
 | 4 | Non-conforming custom column names | Feature "never shows up combined with anything" | 0 vs 13 arity-2 features from identical values |
 | 5 | Monitoring with `AlphaDiscovery(new_bars_df)` instead of `RuleDiscovery` | "The edge decayed" | 357 vs 1 warnings; +4.2pp `undetermined` |
 | 6 | `flat_table()`'s default output | Registry looks bigger/messier than expected | 3 rows vs 1 row on a 3-document toy registry |
-| 7 | Treating unpinned `forge()` as bit-for-bit reproducible | Two "identical" runs disagree | 850/851/855 promoted (measured previously, cited here) |
+| 7 | Treating unpinned `forge()` as bit-for-bit reproducible (≤ 0.4.0, fixed by #323) | Two "identical" runs disagree | 850/851/855 promoted (measured previously, cited here) |
 
 *This document was written by constructing each misuse against
 `forgedge`'s actual source and this repository's reference fixture, running

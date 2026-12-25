@@ -15,9 +15,9 @@ For each it reports wall-clock time, the M2 pass timings and the peak RSS,
 then checks that contracts (``t_stat_by_h``, ``p_value_by_h``, ``h*``,
 direction, grade), the null array and ``tippett_p`` are identical.
 
-Both children run with the same ``PYTHONHASHSEED`` (default 0): forge's
-candidate pool depends on Python's string-hash order, so two runs with
-different seeds are not comparable regardless of this change.
+Both children run with the same ``PYTHONHASHSEED`` (default 0): up to 0.4.0
+forge's candidate pool depends on Python's string-hash order (fixed by #323),
+so runs of those versions are only comparable under the same seed.
 
 Usage
 -----

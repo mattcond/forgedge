@@ -145,7 +145,7 @@ class SearchNullAccumulator:
                 self.best = best.copy()
             else:
                 np.fmax(self.best, best, out=self.best)
-        for k in covered_new:
+        for k in covered_new:  # set-order: irrelevant
             if k in self.covered:
                 continue
             self.covered.add(k)

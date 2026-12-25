@@ -122,7 +122,7 @@ def limit_native_threads(n: int = 1) -> None:
             }
     except OSError:  # not Linux: nothing loaded we can reach this way
         return
-    for path in libs:
+    for path in libs:  # set-order: irrelevant
         try:
             lib = ctypes.CDLL(path)
         except OSError:

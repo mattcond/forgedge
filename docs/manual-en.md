@@ -2458,10 +2458,11 @@ Each entry: symptom → likely cause → how to confirm → fix → how to preve
 
 ### "Two identical `forge()` runs on identical data promote a slightly different number of contracts, or pick a different rule as best"
 
-- **Cause:** confirmed, verified empirically (850/851/855 promoted across repeated runs on the same full-history dataset). `feature_generator.py` iterates `set()` intersections of column names (e.g. `set(roll_min) & set(roll_max)`) whose iteration order depends on Python's per-process string hash randomization (`PYTHONHASHSEED` unset by default) — that order propagates downstream to which candidate survives a pool-truncating cap (e.g. the AND-composer's `_MAX_PAIRS`/`_MAX_TRIPLES`, or the grade-guided composer's pairing order under the two-pass default, §9/§12). `forge()` itself is not bit-for-bit deterministic across process restarts; it *is* deterministic within a single already-running process (the hash seed is fixed for the process's lifetime).
-- **Confirm:** re-run the exact same script twice, as two separate process invocations (not two calls inside one script) — a differing `len(result.promoted)` or a different "best" rule between the two runs confirms this, rather than a real change in inputs/config.
-- **Fix:** pin `PYTHONHASHSEED=0` (or any fixed value) in the environment before starting the process — `examples/wf_period_reduction_test.py` does this automatically by re-executing itself (`os.environ["PYTHONHASHSEED"] = "0"; os.execv(sys.executable, ...)`) if the variable isn't already set, since Python only reads it at interpreter startup — setting it via `os.environ` mid-process has no effect on the current process. Apply the same re-exec pattern (or set the environment variable before launching Python) in any script or service where reproducing an exact `forge()` result across runs matters, e.g. a CI regression test or an audit trail.
-- **Scope:** this affects *exact reproducibility* of a specific run, not correctness — every individual verdict is still computed honestly; it's the population of what gets a chance to be measured (which candidate survives a cap) that can shift by a handful of contracts between unpinned runs.
+- **Affected versions:** up to and including 0.4.0; fixed by #323. Check `forgedge.__version__`.
+- **Cause:** `feature_generator.py` and the grade-guided composer iterated `set()`s of strings, whose order depends on Python's per-process string hash randomization (`PYTHONHASHSEED`). That order decided `event_id`s and which composed pairs survived a cap (850/851/855 promoted across repeated runs on the same dataset).
+- **Fix:** upgrade. On an affected version, set `PYTHONHASHSEED=0` in the environment *before* starting Python — setting it via `os.environ` in a running process has no effect.
+- **Now:** same data, configuration and version give the same candidates, `event_id`s, verdicts and rules in every process. The first run after upgrading may differ once from an older one, even pinned to `PYTHONHASHSEED=0`.
+- **`event_id` is positional** (e.g. `EVT-close_ret_03-DL-0062`): adding columns or candles, or changing the gate, renumbers events. To match events across *different* runs compare `expression`, not `event_id`.
 
 ---
 
@@ -2504,7 +2505,7 @@ Split by data type, because the two halves of this question have different answe
 Because it's hourly-calibrated by design, and `forge()` (not `AlphaConfig` itself) substitutes a daily-calibrated grid for you automatically when `timeframe` is a day or slower (§7, §9, §14). Constructing `AlphaDiscovery` directly bypasses that substitution.
 
 **Is the output of `forge()` deterministic?**
-Given the same input DataFrame and the same configuration, yes — there's no randomness in Event/Alpha/Rule Discovery's own logic. `RotationCalibrator` (not the default `FastRotationNull`, which is exact/exhaustive) uses a seeded RNG (`RotationConfig.seed`, default `20260624`) for its sampled draws, so it too is reproducible given the same seed.
+Given the same input DataFrame, configuration and version, yes, including across separate Python processes, whatever `PYTHONHASHSEED` is (versions up to 0.4.0 depended on it, see §21) — there's no randomness in Event/Alpha/Rule Discovery's own logic. `RotationCalibrator` (not the default `FastRotationNull`, which is exact/exhaustive) uses a seeded RNG (`RotationConfig.seed`, default `20260624`) for its sampled draws, so it too is reproducible given the same seed.
 
 **Does `forgedge` persist anything between runs?**
 No — explicitly and by design (§14's anti-goals, §19). Every `forge()` call is a pure function of its input; persistence is entirely your application's responsibility.

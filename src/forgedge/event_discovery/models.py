@@ -686,7 +686,10 @@ class EventCandidate:
     ----------
     event_id : str
         Human-readable identifier encoding the feature, transform, and index
-        (e.g. ``EVT-close_rsi_25-PR-0042``).
+        (e.g. ``EVT-close_rsi_25-PR-0042``).  The index is positional: the
+        same data, config and version always give the same ids, but any
+        change to them renumbers events — match events across runs by
+        ``expression``.
     status : str
         Pipeline status tag; always ``"CANDIDATE"`` at this stage.
     components : list[EventComponent]

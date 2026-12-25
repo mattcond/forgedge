@@ -659,23 +659,16 @@ entries here.
     fields explicitly, decoupled from this class-default change (see
     pitfall #21 and `references/api-reference.md`'s TargetOptimizer
     section).
-24. **`forge()` is not bit-for-bit deterministic across process restarts.**
-    `feature_generator.py` iterates `set()` intersections of column names,
-    whose order depends on Python's per-process string hash randomization
-    (`PYTHONHASHSEED` unset by default); that order propagates to which
-    candidate survives a pool-truncating cap (AND-composer/grade-guided
-    composer), so two separate invocations of an identical script on
-    identical data can promote a slightly different number of contracts or
-    pick a different "best" rule — verified empirically (850/851/855
-    promoted across repeated runs). It **is** deterministic within one
-    already-running process. Fix: pin `PYTHONHASHSEED` in the environment
-    *before* the interpreter starts — setting it via `os.environ` mid-script
-    has no effect, since Python only reads it at startup; re-exec the
-    script if you need it self-contained (`os.environ["PYTHONHASHSEED"] =
-    "0"; os.execv(sys.executable, [sys.executable] + sys.argv)` as the very
-    first lines, as `examples/wf_period_reduction_test.py` does). Matters
-    for CI regression tests or any audit trail that expects an exact
-    `forge()` result to reproduce run to run.
+24. **Up to 0.4.0, `forge()` is not bit-for-bit deterministic across process
+    restarts** (fixed by #323). `set()`s of strings were iterated in
+    `feature_generator.py` and in the grade-guided composer; their order
+    depends on `PYTHONHASHSEED` and reached `event_id`s and the pairs
+    composed under a cap (850/851/855 promoted across repeated runs). On an
+    affected version pin `PYTHONHASHSEED` *before* the interpreter starts.
+    When editing forgedge, never iterate a set where order can leak: wrap it
+    in `sorted()` — `tests/test_determinism.py` enforces it. `event_id` is
+    still positional (more columns or candles renumber events): match events
+    across different runs by `expression`.
 25. **A candidate that used to come back `direction="undetermined"` on the
     default config may now get a direction.** `PromotionThresholds
     .require_significant_direction=True` (the default) used to mean "`h*`

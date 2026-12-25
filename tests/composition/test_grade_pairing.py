@@ -541,7 +541,7 @@ class TestGradeGuidedComposeDeterminismAndDiversity:
         """The concrete, in-process provable version of issue #254's
         cross-process bug: two identical runs produced two different
         composed pools purely because FeatureGenerator's set() iteration
-        order is hash-seed-randomized per process (issue #24), and
+        order was hash-seed-randomized per process (fixed by #323), and
         ANDComposer's own traversal shuffle only reproduces given a fixed
         pool order. grade_guided_compose's canonical sort (by
         RawEvent.component.expression) removes the dependency: feeding the
