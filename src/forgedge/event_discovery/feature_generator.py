@@ -1025,7 +1025,7 @@ class FeatureGenerator:
 
         new_cols: dict[str, pd.Series] = {}
 
-        for key in set(macd_line) & set(macd_signal):
+        for key in sorted(set(macd_line) & set(macd_signal)):
             base, fast, slow = key
             line_col = macd_line[key]
             sig_col = macd_signal[key]
@@ -1109,7 +1109,7 @@ class FeatureGenerator:
 
         new_cols: dict[str, pd.Series] = {}
 
-        for period in set(aroon_up) & set(aroon_down):
+        for period in sorted(set(aroon_up) & set(aroon_down)):
             up_col = aroon_up[period]
             down_col = aroon_down[period]
             tag = f"aroon{period:02d}_updown"
@@ -1200,7 +1200,7 @@ class FeatureGenerator:
 
         new_cols: dict[str, pd.Series] = {}
 
-        for period in set(price_ret) & set(vol_ret):
+        for period in sorted(set(price_ret) & set(vol_ret)):
             p_col = price_ret[period]
             v_col = vol_ret[period]
             tag = f"close_ret{period:02d}_volume_ret{period:02d}"
@@ -1398,7 +1398,7 @@ class FeatureGenerator:
 
         new_cols: dict[str, pd.Series] = {}
 
-        for key in set(bb_lower) & set(bb_upper):
+        for key in sorted(set(bb_lower) & set(bb_upper)):
             base, param = key
             lower_col = bb_lower[key]
             upper_col = bb_upper[key]
@@ -1433,7 +1433,7 @@ class FeatureGenerator:
             else:
                 roll_max[key] = col
 
-        for key in set(roll_min) & set(roll_max):
+        for key in sorted(set(roll_min) & set(roll_max)):
             base, param = key
             min_col = roll_min[key]
             max_col = roll_max[key]
