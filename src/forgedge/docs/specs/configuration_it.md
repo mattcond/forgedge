@@ -217,7 +217,7 @@ Letto solo quando `two_pass_composition=True`.
 | Parametro | Tipo | Default | Descrizione |
 |---|---|---|---|
 | `max_components` | int | `2` | `3` compone anche triple (issue #254 Fase 4); il terzo componente di una tripla è vincolato dal grado radice proprio della coppia seme. |
-| `adjacency` | dict[str, tuple[str,...]] | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | Con quali gradi un grado radice può accoppiarsi. Simmetrico — una coppia `(X, Y)` è ammessa se `Y` compare sotto `X` o viceversa. |
+| `adjacency` | dict[str, tuple[str,...]] | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | Con quali gradi un grado radice può accoppiarsi. Simmetrico — una coppia `(X, Y)` è ammessa se `Y` compare sotto `X` o viceversa. Una coppia `(X, X)` è ammessa solo se `X` compare nella propria riga: di default niente `(D, D)`. |
 | `per_stratum_pair_cap` | int | `100` | Rappresentazione minima garantita per ogni strato di grado presente nel pool, interlacciata round-robin (non un tetto rigido). |
 | `per_stratum_triple_cap` | int | `50` | Idem, per le triple. |
 | `include_singles_in_pass2` | bool | `True` | Raggruppa i candidati 1D originali insieme a quelli composti per la seconda passata di Alpha Discovery. |

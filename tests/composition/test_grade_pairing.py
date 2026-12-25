@@ -6,6 +6,9 @@ import pandas as pd
 import pytest
 
 from forgedge.composition import GradePairingConfig, grade_guided_compose
+from forgedge.composition.grade_pairing import _describe_strata
+from forgedge.event_discovery import and_composer
+from forgedge.event_discovery.and_composer import ANDComposer
 from forgedge.event_discovery.consistency_gate import ConsistencyGate, _build_month_index
 from forgedge.event_discovery.models import (
     ActivationStats,
@@ -252,7 +255,10 @@ class TestGradeGuidedCompose:
         # Two strata present (A_same, D_same) -> total budget = 2 * per_stratum_pair_cap.
         # A flat cap under naive concatenation (D enumerated first) would spend
         # the whole budget on D-D pairs alone, exactly the v1 bug the issue reports.
-        config = GradePairingConfig(per_stratum_pair_cap=2)
+        # D-D pairs are off by default (#325): enable them for this fixture.
+        config = GradePairingConfig(
+            per_stratum_pair_cap=2, adjacency={"A": ("A",), "D": ("D",)},
+        )
         composed = grade_guided_compose(candidates, contracts, ts, config, gate)
 
         grade_of_expr = _grade_lookup_by_expression(candidates, contracts)
@@ -471,10 +477,11 @@ class TestGradeGuidedComposeTriples:
         # 1 * per_stratum_triple_cap exactly.
         config = GradePairingConfig(
             max_components=3, per_stratum_pair_cap=50, per_stratum_triple_cap=3,
+            adjacency={"D": ("D",)},  # off by default (#325)
         )
         composed = grade_guided_compose(candidates, contracts, ts, config, gate)
         triples = [ev for ev in composed if len(ev.components) == 3]
-        assert len(triples) <= 3
+        assert 0 < len(triples) <= 3
 
     def test_exhaustive_tier_is_not_bounded_by_the_per_stratum_cap(self):
         """A stratum rooted only in {A, B} (rare-by-construction grades, per
@@ -593,7 +600,8 @@ class TestGradeGuidedComposeDeterminismAndDiversity:
                 contracts.append(_contract(e1, "D"))
                 contracts.append(_contract(e2, "D"))
 
-        config = GradePairingConfig(per_stratum_pair_cap=n_pairs)
+        # D-D pairs are off by default (#325): enable them for this fixture.
+        config = GradePairingConfig(per_stratum_pair_cap=n_pairs, adjacency={"D": ("D",)})
         composed = grade_guided_compose(candidates, contracts, ts, config, gate)
 
         assert len(composed) <= n_pairs, "per_stratum_pair_cap must bound a non-exhaustive stratum"
@@ -604,6 +612,89 @@ class TestGradeGuidedComposeDeterminismAndDiversity:
             f"expected all {n_pairs} distinct feature pairs represented under the cap, "
             f"got {source_pairs}"
         )
+
+
+def _graded_pool(counts, seed=325):
+    """Overlapping, gate-passing singles: ``counts[grade]`` events per grade."""
+    gate, ts, month_idx, n_months = _gate_and_ts()
+    series = _overlapping_group(np.random.default_rng(seed), len(ts), sum(counts.values()))
+    candidates, contracts = [], []
+    grades = [g for g, k in counts.items() for _ in range(k)]
+    for i, (g, s) in enumerate(zip(grades, series)):
+        # Interleave names across grades, so the canonical order mixes them.
+        candidates.append(_candidate(f"EVT-{i}", f"feat_{(i * 7) % 97:02d}", s, gate, month_idx, n_months))
+        contracts.append(_contract(f"EVT-{i}", g))
+    return candidates, contracts, ts, gate
+
+
+class TestSameGradeStrataFollowAdjacency:
+    """#325, point 1: ``X_same`` exists only if ``X`` is in its own row."""
+
+    def _strata(self, **cfg):
+        candidates, contracts, ts, gate = _graded_pool({"A": 3, "C": 3, "D": 4})
+        composed = grade_guided_compose(candidates, contracts, ts, GradePairingConfig(**cfg), gate)
+        return _strata_of(composed, _grade_lookup_by_expression(candidates, contracts))
+
+    def test_default_has_no_d_d_pairs(self):
+        assert self._strata() == {("A", "A"), ("C", "C"), ("C", "D")}
+
+    def test_d_d_pairs_can_be_enabled(self):
+        adjacency = {**GradePairingConfig().adjacency, "D": ("D",)}
+        assert self._strata(adjacency=adjacency) == {
+            ("A", "A"), ("C", "C"), ("C", "D"), ("D", "D")}
+
+    def test_rule_applies_to_every_grade(self):
+        assert self._strata(adjacency={"C": ("D",)}) == {("C", "D")}
+
+    def test_strata_summary_names_unpaired_grades(self):
+        _, contracts, _, _ = _graded_pool({"A": 3, "C": 3, "D": 4})
+        msg = _describe_strata(GradePairingConfig(), contracts)
+        assert msg == (
+            "grades A=3, C=3, D=4; strata A_same, C_same, C_D; no same-grade "
+            "pairs for D (not listed in its own adjacency row)")
+
+
+class TestPairMaskOnlySavesMemory:
+    """#325, point 2: pairs outside the stratum are not listed at all, with
+    the same composed events in the same order as when they were dropped later."""
+
+    @pytest.mark.parametrize("max_components", [2, 3])
+    @pytest.mark.parametrize("pair_cap,safety_cap", [(3, 4), (100, 20000)])
+    def test_identical_with_and_without_mask(self, monkeypatch, max_components, pair_cap, safety_cap):
+        candidates, contracts, ts, gate = _graded_pool({"A": 3, "B": 4, "C": 4, "D": 5})
+        cfg = GradePairingConfig(
+            max_components=max_components, per_stratum_pair_cap=pair_cap,
+            per_stratum_triple_cap=pair_cap, exhaustive_safety_cap=safety_cap,
+        )
+        masks = []
+        original = ANDComposer.compose
+
+        def run(use_mask):
+            def compose(self, pool, *a, pair_mask_fn=None, **k):
+                masks.append(pair_mask_fn is not None)
+                return original(self, pool, *a, pair_mask_fn=pair_mask_fn if use_mask else None, **k)
+            monkeypatch.setattr(ANDComposer, "compose", compose)
+            return grade_guided_compose(candidates, contracts, ts, cfg, gate)
+
+        with_mask, without = run(True), run(False)
+        assert any(masks), "mixed strata must pass a mask"
+        assert [c.expression for c in with_mask] == [c.expression for c in without]
+        for a, b in zip(with_mask, without):
+            pd.testing.assert_series_equal(a.event_series, b.event_series)
+        if max_components == 3:
+            assert any(len(c.components) == 3 for c in with_mask)
+
+    def test_mixed_stratum_lists_only_cross_grade_pairs(self, monkeypatch):
+        candidates, contracts, ts, gate = _graded_pool({"C": 4, "D": 9})
+        listed = []
+        original = and_composer._stratified_pair_order
+
+        def spy(pool, ii, jj, *a):
+            listed.append(len(ii))
+            return original(pool, ii, jj, *a)
+        monkeypatch.setattr(and_composer, "_stratified_pair_order", spy)
+        grade_guided_compose(candidates, contracts, ts, GradePairingConfig(), gate)
+        assert listed == [4 * 3 // 2, 4 * 9]   # C_same, C_D
 
 
 class TestGradeGuidedComposeRealPipeline:
@@ -637,7 +728,7 @@ class TestGradeGuidedComposeRealPipeline:
         assert composed, "real pipeline output must produce at least one composed candidate"
 
         grade_of_expr = _grade_lookup_by_expression(candidates, contracts)
-        allowed = {("A", "A"), ("B", "B"), ("C", "C"), ("D", "D"),
+        allowed = {("A", "A"), ("B", "B"), ("C", "C"),
                    ("A", "B"), ("B", "C"), ("C", "D")}
         strata = _strata_of(composed, grade_of_expr)
         assert strata <= allowed, f"composed pairs outside the allowed adjacency scheme: {strata - allowed}"

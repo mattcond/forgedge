@@ -1628,7 +1628,7 @@ Parametri di composizione propri di `forge()` (non campi di `DiscoveryConfig` �
 | Campo | Default | Significato |
 |---|---|---|
 | `max_components` | `2` | `3` compone anche triple (#254 Fase 4) |
-| `adjacency` | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | con quali gradi può accoppiarsi un grado radice — simmetrico |
+| `adjacency` | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | con quali gradi può accoppiarsi un grado radice — simmetrico. Vale anche per lo stesso grado: `X`-`X` si compone solo se `X` è nella propria riga, quindi di default niente D-D (si riattiva con `"D": ("D",)`, al costo di diversi GB di memoria se gli eventi D sono molti) |
 | `per_stratum_pair_cap` | `100` | rappresentazione minima garantita per strato di grado (round-robin, non un tetto rigido) |
 | `per_stratum_triple_cap` | `50` | idem, per le triple |
 | `exhaustive_grades` | `{"A", "B"}` | gli strati fatti solo di questi gradi usano `exhaustive_safety_cap` al posto dei due cap sopra |

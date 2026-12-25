@@ -68,6 +68,7 @@ from .alpha_discovery.rotation_cache import RotationNullCache, SearchNullAccumul
 from .calibration import FastRotationNull, RotationCalibrator, search_null_report
 from .calibration.models import CalibrationReport, RotationConfig
 from .composition import GradePairingConfig, grade_guided_compose
+from .composition.grade_pairing import _describe_strata
 from .ledger import HypothesisLedger
 from .event_discovery.consistency_gate import ConsistencyGate
 from .event_discovery.discovery import DiscoveryConfig, EventDiscovery
@@ -952,6 +953,9 @@ def forge(
         gate_for_composition = ConsistencyGate(
             event_discovery_config.gate_params
             if event_discovery_config is not None else GateParams()
+        )
+        report.stage(
+            f"Grade-guided composition — {_describe_strata(effective_gpc, contracts_pass1)}"
         )
         composed = grade_guided_compose(
             alpha_candidates, contracts_pass1,

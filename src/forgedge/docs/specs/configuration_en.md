@@ -231,7 +231,7 @@ Read only when `two_pass_composition=True`.
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `max_components` | int | `2` | `3` also composes triples (issue #254 Phase 4); a triple's third component is constrained by the seed pair's own root grade. |
-| `adjacency` | dict[str, tuple[str,...]] | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | Which grades a root grade may pair with. Symmetric — an `(X, Y)` pair is allowed whenever `Y` is listed under `X` or vice versa. |
+| `adjacency` | dict[str, tuple[str,...]] | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | Which grades a root grade may pair with. Symmetric — an `(X, Y)` pair is allowed whenever `Y` is listed under `X` or vice versa. An `(X, X)` pair is allowed only if `X` is in its own row: no `(D, D)` by default. |
 | `per_stratum_pair_cap` | int | `100` | Guaranteed minimum representation per grade stratum present in the pool, round-robin interleaved (not a hard ceiling). |
 | `per_stratum_triple_cap` | int | `50` | Same, for triples. |
 | `include_singles_in_pass2` | bool | `True` | Pool the original 1D candidates alongside composed ones for the second Alpha Discovery pass. |
