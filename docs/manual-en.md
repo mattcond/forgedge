@@ -1609,7 +1609,7 @@ Every module accepts a dataclass carrying its knobs. This section covers the one
 | Field | Default | Meaning |
 |---|---|---|
 | `max_components` | `2` | `3` also composes triples (#254 Phase 4) |
-| `adjacency` | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | which grades a root grade may pair with — symmetric |
+| `adjacency` | `{"A": ("A","B"), "B": ("B","C"), "C": ("C","D")}` | which grades a root grade may pair with — symmetric. Same-grade pairs too: `X`-`X` is composed only if `X` is in its own row, so no D-D by default (add `"D": ("D",)`, at several GB of memory on a large D pool) |
 | `per_stratum_pair_cap` | `100` | guaranteed minimum representation per grade stratum (round-robin, not a hard ceiling) |
 | `per_stratum_triple_cap` | `50` | same, for triples |
 | `exhaustive_grades` | `{"A", "B"}` | strata made only of these grades use `exhaustive_safety_cap` instead of the two caps above |

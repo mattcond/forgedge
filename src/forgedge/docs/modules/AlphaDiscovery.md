@@ -1157,7 +1157,9 @@ composed = grade_guided_compose(
 
 Stesso grado per primo (`A_same`, `B_same`, ...), poi grado adiacente via
 uno schema radice+partner (default `A<->{A,B}`, `B<->{B,C}`, `C<->{C,D}` —
-`D` non è mai radice, raggiunto solo come partner di `B`/`C`). Il terzo
+`D` non è mai radice, raggiunto solo come partner di `C`). `X_same` si compone
+solo se `X` compare nella propria riga di `adjacency`: `D_same` è quindi spento
+di default e si riattiva con `"D": ("D",)` (issue #325). Il terzo
 componente di una tripla è vincolato dal grado *radice* della coppia seme
 (il migliore, alfabeticamente, dei due), via la stessa relazione di
 adiacenza. `per_stratum_pair_cap`/`per_stratum_triple_cap` garantiscono a

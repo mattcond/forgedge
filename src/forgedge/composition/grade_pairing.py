@@ -7,10 +7,11 @@ signal than structural correlation (see the issue's own AMZN 1D experiment:
 122 PARTIAL-EDGE/EDGE contracts vs. 5 from structural pairing on the same
 data).
 
-Pairing scheme: same grade first (``A_same``, ``B_same``, ...), then
-adjacent grade via a root+partner scheme read off
-``GradePairingConfig.adjacency`` (default A<->{A,B}, B<->{B,C}, C<->{C,D} —
-D is never a root, only ever reached as B/C's partner).
+Pairing scheme: same grade first (``A_same``, ``B_same``, ``C_same``), then
+adjacent grade, both read off ``GradePairingConfig.adjacency`` (default
+A<->{A,B}, B<->{B,C}, C<->{C,D}). ``X_same`` is composed only when ``X`` is
+listed in its own row (issue #325): D has no row by default, so it is never a
+root and there is no ``D_same`` — D is only ever reached as C's partner.
 
 Each grade stratum is composed via its **own, independent**
 ``ANDComposer.compose()`` call (one call per ``(stratum_key, grade_set)``
@@ -56,8 +57,8 @@ practice, far fewer admissible pairs than the cap — "exhaustive" for those
 strata costs nothing extra; it's what ``min(cap, available)`` already gives
 once each stratum gets its own independent budget instead of sharing one
 global cap. The strata that actually need sampling (anything touching C or
-D — ``D_same`` alone was 97.6% of the admissible pair space measured on
-DAAX) get ``per_stratum_pair_cap``/``per_stratum_triple_cap`` as before, now
+D — D-D pairs alone were 97.6% of the admissible pair space measured on
+DAAX, before #325 stopped composing them by default) get ``per_stratum_pair_cap``/``per_stratum_triple_cap`` as before, now
 combined with the feature-pair stratification above.
 
 That "far fewer than the cap" held on DAAX but not on 1H crypto tables: there
@@ -69,7 +70,7 @@ the full empirical writeup this design is based on.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, List, Optional, Tuple
 
@@ -105,6 +106,18 @@ class GradePairingConfig:
         pair is allowed whenever ``Y`` is listed under ``X`` *or* ``X`` is
         listed under ``Y`` (so ``"B": ("B","C")`` alone is enough to also
         allow an A-graded event to pair with B, via A's own entry).
+
+        Same-grade pairs follow the same rule (issue #325): ``X_same`` is
+        composed only if ``X`` appears in its own row, so ``{"A": ("B",)}``
+        composes A-B but not A-A. The default has no ``"D"`` row, hence no
+        D-D pairs; add ``"D": ("D",)`` to compose them. Mind the memory: a
+        same-grade stratum lists all ``n * (n - 1) / 2`` pairs of its grade
+        whatever ``per_stratum_pair_cap`` is, at roughly 110 bytes each —
+        ~5 GB for the 9,207 D events of a daily BTCEUR table. The same cost
+        applies to any grade that grows as large.
+
+        Governs pairs only: a triple's third component may always carry the
+        seed pair's root grade, listed in its own row or not.
     per_stratum_pair_cap : int
         Maximum pairs composed from a single grade stratum (e.g. ``B_C``),
         applied independently per stratum — a stratum's budget is never
@@ -162,8 +175,9 @@ def _enumerate_strata(
     config: GradePairingConfig, grades_present: set,
 ) -> List[Tuple[str, FrozenSet[str]]]:
     """List every ``(stratum_key, grade_set)`` reachable from the grades
-    actually present in this pool: same-grade for each grade, plus
-    adjacent-grade pairs per ``config.adjacency``.
+    actually present in this pool: same-grade for each grade listed in its
+    own ``config.adjacency`` row (#325), plus adjacent-grade pairs per
+    ``config.adjacency``.
 
     One entry here becomes one independent ``ANDComposer.compose()`` call
     in :func:`grade_guided_compose` — see the module docstring for why
@@ -173,12 +187,36 @@ def _enumerate_strata(
     strata: List[Tuple[str, FrozenSet[str]]] = []
     presents = sorted(grades_present)
     for g in presents:
-        strata.append((f"{g}_same", frozenset({g})))
+        if g in config.adjacency.get(g, ()):
+            strata.append((f"{g}_same", frozenset({g})))
     for i, g1 in enumerate(presents):
         for g2 in presents[i + 1:]:
             if g2 in config.adjacency.get(g1, ()) or g1 in config.adjacency.get(g2, ()):
                 strata.append((f"{g1}_{g2}", frozenset({g1, g2})))
     return strata
+
+
+def _describe_strata(
+    config: GradePairingConfig, contracts: List[AlphaContract],
+) -> str:
+    """One-line summary of what will be composed: grade counts, strata, and
+    the grades present that get no same-grade pairs (#325)."""
+    counts = Counter(
+        c.alpha_score.grade for c in contracts
+        if c.alpha_score is not None and c.alpha_score.grade
+    )
+    strata = [key for key, _ in _enumerate_strata(config, set(counts))]
+    unpaired = [g for g in sorted(counts) if f"{g}_same" not in strata]
+    msg = (
+        "grades " + (", ".join(f"{g}={counts[g]}" for g in sorted(counts)) or "none")
+        + "; strata " + (", ".join(strata) or "none")
+    )
+    if unpaired:
+        msg += (
+            "; no same-grade pairs for " + ", ".join(unpaired)
+            + " (not listed in its own adjacency row)"
+        )
+    return msg
 
 
 def _pair_matches_stratum(ga: str, gb: str, grades: FrozenSet[str]) -> bool:
@@ -371,6 +409,15 @@ def grade_guided_compose(
 
         feature_pair_stratify.batch_codes = _batch_codes
 
+        def _stratum_pair_mask(pool_, _grades: FrozenSet[str] = grades) -> np.ndarray:
+            """Matrix form of ``_pair_matches_stratum`` over the pool, so
+            pairs of other strata are never listed (#325): a mixed stratum's
+            pool holds both grades, and their same-grade pairs can outnumber
+            the wanted ones by orders of magnitude."""
+            gr = np.array([grade_of[id(r)] for r in pool_])
+            in_lo, in_hi = gr == min(_grades), gr == max(_grades)
+            return (in_lo[:, None] & in_hi[None, :]) | (in_hi[:, None] & in_lo[None, :])
+
         def triple_third_filter(
             a: RawEvent, b: RawEvent, c: RawEvent, _root: str = root,
         ) -> bool:
@@ -388,6 +435,8 @@ def grade_guided_compose(
             max_pairs=pair_cap,
             max_triples=triple_cap,
             triple_third_filter=triple_third_filter if config.max_components >= 3 else None,
+            # A pool holding only this stratum's one grade has nothing to exclude.
+            pair_mask_fn=_stratum_pair_mask if len(pool_grades) > 1 else None,
             max_constituent_jaccard=config.max_constituent_jaccard,
         ))
 

@@ -327,6 +327,7 @@ class ANDComposer:
         max_pairs: Optional[int] = None,
         max_triples: Optional[int] = None,
         triple_third_filter: Optional[Callable[[RawEvent, RawEvent, RawEvent], bool]] = None,
+        pair_mask_fn: Optional[Callable[[list[RawEvent]], np.ndarray]] = None,
     ) -> list[RawEvent]:
         """Generate valid AND compositions and return those passing the gate.
 
@@ -466,6 +467,17 @@ class ANDComposer:
             (each seed pair's ``valid_k`` is still shuffled by
             ``_shuffle_order`` alone) — only which pairs become seeds, and in
             what order, is affected.
+        pair_mask_fn : callable or None, keyword-only
+            Restricts which pairs are *listed* at all (issue #325).
+            ``pair_mask_fn(pool)`` returns a symmetric boolean
+            ``(n_pool, n_pool)`` matrix; a pair whose entry is ``False`` is
+            never enumerated, so it costs no memory — unlike a pair dropped
+            by ``stratify_fn`` returning ``None``, whose indices and stratum
+            code are materialized first. When the excluded pairs are exactly
+            (a subset of) those ``stratify_fn`` drops, the output is
+            identical, order included. Applies to pair formation only: a
+            triple's third component is still searched over the whole pool.
+            ``None`` (default) lists every structurally valid pair.
         max_pairs, max_triples : int or None, keyword-only
             Override ``_MAX_PAIRS``/``_MAX_TRIPLES`` for this call. ``None``
             (default) keeps today's module-level caps (2000 / 500). A
@@ -563,7 +575,10 @@ class ANDComposer:
         triples: list[RawEvent] = []
 
         valid_mask = _validity_mask(pool)
-        ii_all, jj_all = np.where(np.triu(valid_mask, k=1))
+        # valid_mask itself stays unrestricted: the triple search below reads it.
+        pair_valid = valid_mask if pair_mask_fn is None else valid_mask & pair_mask_fn(pool)
+        ii_all, jj_all = np.where(np.triu(pair_valid, k=1))
+        del pair_valid
         if stratify_fn is None:
             n_pairs = len(ii_all)
             pair_perm = _shuffle_order(n_pairs, shuffle_rng)
