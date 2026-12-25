@@ -659,23 +659,17 @@ entries here.
     fields explicitly, decoupled from this class-default change (see
     pitfall #21 and `references/api-reference.md`'s TargetOptimizer
     section).
-24. **`forge()` is not bit-for-bit deterministic across process restarts.**
-    `feature_generator.py` iterates `set()` intersections of column names,
-    whose order depends on Python's per-process string hash randomization
-    (`PYTHONHASHSEED` unset by default); that order propagates to which
-    candidate survives a pool-truncating cap (AND-composer/grade-guided
-    composer), so two separate invocations of an identical script on
-    identical data can promote a slightly different number of contracts or
-    pick a different "best" rule — verified empirically (850/851/855
-    promoted across repeated runs). It **is** deterministic within one
-    already-running process. Fix: pin `PYTHONHASHSEED` in the environment
-    *before* the interpreter starts — setting it via `os.environ` mid-script
-    has no effect, since Python only reads it at startup; re-exec the
-    script if you need it self-contained (`os.environ["PYTHONHASHSEED"] =
-    "0"; os.execv(sys.executable, [sys.executable] + sys.argv)` as the very
-    first lines, as `examples/wf_period_reduction_test.py` does). Matters
-    for CI regression tests or any audit trail that expects an exact
-    `forge()` result to reproduce run to run.
+24. **`forge()` results depending on `PYTHONHASHSEED` on older versions.**
+    Fixed. `feature_generator.py` iterated `set()` intersections of string
+    keys and `grade_pairing.py` a `frozenset` of grades, so the per-process
+    string hash seed decided which candidates survived a pool-truncating cap
+    (850/851/855 promoted across identical runs). Both orders are now fixed;
+    `tests/test_hash_seed_determinism.py` guards it by running two
+    subprocesses with different seeds. On an older `forgedge`, pin
+    `PYTHONHASHSEED` *before* the interpreter starts (setting `os.environ`
+    mid-script has no effect). When contributing: never iterate a `set`/
+    `frozenset` of strings where the order can reach the output — use
+    `sorted(...)` or filter an ordered dict/list.
 25. **A candidate that used to come back `direction="undetermined"` on the
     default config may now get a direction.** `PromotionThresholds
     .require_significant_direction=True` (the default) used to mean "`h*`

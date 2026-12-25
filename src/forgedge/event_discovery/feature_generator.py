@@ -1025,7 +1025,8 @@ class FeatureGenerator:
 
         new_cols: dict[str, pd.Series] = {}
 
-        for key in set(macd_line) & set(macd_signal):
+        # Column order, not set order: str hashes are randomised per process.
+        for key in [k for k in macd_line if k in macd_signal]:
             base, fast, slow = key
             line_col = macd_line[key]
             sig_col = macd_signal[key]
@@ -1398,7 +1399,8 @@ class FeatureGenerator:
 
         new_cols: dict[str, pd.Series] = {}
 
-        for key in set(bb_lower) & set(bb_upper):
+        # Column order, not set order: str hashes are randomised per process.
+        for key in [k for k in bb_lower if k in bb_upper]:
             base, param = key
             lower_col = bb_lower[key]
             upper_col = bb_upper[key]
@@ -1433,7 +1435,8 @@ class FeatureGenerator:
             else:
                 roll_max[key] = col
 
-        for key in set(roll_min) & set(roll_max):
+        # Column order, not set order: str hashes are randomised per process.
+        for key in [k for k in roll_min if k in roll_max]:
             base, param = key
             min_col = roll_min[key]
             max_col = roll_max[key]

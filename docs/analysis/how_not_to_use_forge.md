@@ -304,7 +304,11 @@ document the registry holds."
 
 ---
 
-## A seventh pattern, already measured elsewhere in this repository
+## A seventh pattern, already measured elsewhere in this repository (since fixed)
+
+> **Fixed.** `forge()` no longer depends on `PYTHONHASHSEED`; see
+> `tests/test_hash_seed_determinism.py`. The text below describes older
+> versions.
 
 **Two identical `forge()` runs, same code, same data, promote a different
 number of contracts — silently, no exception.** This isn't reproduced fresh
@@ -334,7 +338,7 @@ the interpreter starts (see the manual entry for the exact re-exec pattern).
 | 4 | Non-conforming custom column names | Feature "never shows up combined with anything" | 0 vs 13 arity-2 features from identical values |
 | 5 | Monitoring with `AlphaDiscovery(new_bars_df)` instead of `RuleDiscovery` | "The edge decayed" | 357 vs 1 warnings; +4.2pp `undetermined` |
 | 6 | `flat_table()`'s default output | Registry looks bigger/messier than expected | 3 rows vs 1 row on a 3-document toy registry |
-| 7 | Treating unpinned `forge()` as bit-for-bit reproducible | Two "identical" runs disagree | 850/851/855 promoted (measured previously, cited here) |
+| 7 | Treating unpinned `forge()` as bit-for-bit reproducible (older versions; since fixed) | Two "identical" runs disagree | 850/851/855 promoted (measured previously, cited here) |
 
 *This document was written by constructing each misuse against
 `forgedge`'s actual source and this repository's reference fixture, running

@@ -1176,7 +1176,7 @@ La prima implementazione faceva **un'unica chiamata condivisa** a
 `compose()` sull'intero pool con uno `stratify_fn` che chiave ogni coppia
 per strato di grado, budget complessivo `n_strata x per_stratum_pair_cap`.
 Misurato su DAX 1H, questo approccio aveva due problemi reali: (1) **non
-determinismo cross-processo** — l'ordine del pool in ingresso dipende
+determinismo cross-processo** — l'ordine del pool in ingresso dipendeva
 dall'iterazione di `set()` di `FeatureGenerator` con hash randomizzato per
 processo (vedi pitfall #24 della skill `forgedge`), e lo shuffle a seed
 fisso di `ANDComposer` riproduce lo stesso risultato solo a parità di

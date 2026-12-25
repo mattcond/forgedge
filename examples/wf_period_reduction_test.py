@@ -36,8 +36,9 @@ Verifiche
 
 Riproducibilità
 ---------------
-``forge()`` non è bit-per-bit deterministico tra run identiche: alcuni punti
-di ``feature_generator.py`` iterano intersezioni di ``set()`` di stringhe
+Nelle versioni precedenti di forgedge (il difetto è ora corretto) ``forge()``
+non è bit-per-bit deterministico tra run identiche: alcuni punti di
+``feature_generator.py`` iterano intersezioni di ``set()`` di stringhe
 (es. ``set(roll_min) & set(roll_max)``), il cui ordine dipende dall'hash
 delle stringhe — randomizzato per processo in Python di default
 (``PYTHONHASHSEED`` non impostato). Quell'ordine si propaga fino a quale

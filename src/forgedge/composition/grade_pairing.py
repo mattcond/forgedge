@@ -24,8 +24,8 @@ this:
 * **Cross-process non-determinism.** ``ANDComposer``'s own pair/triple
   traversal shuffle uses a fixed seed (issue #230), which only guarantees
   reproducibility *given* a fixed pool order — and the pool's incoming
-  order depends on ``FeatureGenerator``'s internal ``set()`` iteration,
-  which is hash-seed-randomized per Python process (issue #24). Two
+  order depended on ``FeatureGenerator``'s internal ``set()`` iteration,
+  which was hash-seed-randomized per Python process (issue #24). Two
   identical runs of the same config on the same data produced two
   different "best" composed rules purely because the process restarted.
   Sorting the pool by a canonical key (``RawEvent.component.expression``,
@@ -320,9 +320,9 @@ def grade_guided_compose(
     if len(raw_events) < 2:
         return []
 
-    # Canonical, deterministic order (see module docstring): removes the
-    # dependency on FeatureGenerator's hash-seed-randomized set() iteration
-    # order (issue #24) from which pairs get composed and returned.
+    # Canonical, deterministic order (see module docstring): which pairs get
+    # composed and returned must not depend on the order candidates arrive in
+    # (issue #24).
     raw_events.sort(key=lambda r: r.component.expression)
 
     by_grade: Dict[str, List[RawEvent]] = defaultdict(list)
@@ -343,7 +343,9 @@ def grade_guided_compose(
         # mismatched pair (e.g. A-B) slip into the "A_same" stratum's own
         # pair output.
         pool_grades = grades | _reachable_from_root(config, root) if config.max_components >= 3 else grades
-        pool = [r for g in pool_grades for r in by_grade[g]]
+        # sorted(): iterating the frozenset itself would follow PYTHONHASHSEED
+        # and undo the canonical order established above.
+        pool = [r for g in sorted(pool_grades) for r in by_grade[g]]
         if len(pool) < 2:
             continue
 
