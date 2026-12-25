@@ -78,6 +78,7 @@ from .bitpack import (
     unpack_row,
 )
 from .consistency_gate import ConsistencyGate, _build_month_index, _eff_max_dispersion, _gate_pass
+from .pair_windows import PairStrata, PairValidity, iter_stratified_pairs, rechunk
 from .models import (
     EventCandidate,
     EventComponent,
@@ -119,6 +120,9 @@ _CHUNK_SIZE = 5_000
 # (K, n_months) temporaries alongside it.
 _EPISODE_CHUNK_BUDGET_BYTES = 1_000_000_000  # ~1 GB
 _EPISODE_BYTES_PER_CELL = 25
+
+# Events whose activations are decoded together before bit-packing.
+_ACTIVATION_BLOCK = 256
 
 # Maximum number of events to retain per (feature, transform) slot
 # before cross-feature AND composition.  Within-slot events differ only
@@ -211,11 +215,6 @@ def _stratified_pair_order(
         Reordered (and possibly shortened) ``(ii, jj)``, ready to feed the
         same chunked pair-evaluation loop ``compose()`` already runs.
     """
-    batch = getattr(stratify_fn, "batch_codes", None)
-    if batch is not None:
-        return _stratified_pair_order_codes(
-            np.asarray(batch(pool, ii_all, jj_all), dtype=np.int64), ii_all, jj_all, rng,
-        )
     strata: dict[str, list[int]] = defaultdict(list)
     for pos in range(len(ii_all)):
         i, j = int(ii_all[pos]), int(jj_all[pos])
@@ -231,44 +230,6 @@ def _stratified_pair_order(
         pos for group in zip_longest(*strata.values()) for pos in group if pos is not None
     ]
     order = np.array(interleaved, dtype=int)
-    return ii_all[order], jj_all[order]
-
-
-def _stratified_pair_order_codes(
-    codes: np.ndarray,
-    ii_all: np.ndarray,
-    jj_all: np.ndarray,
-    rng: np.random.Generator,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized :func:`_stratified_pair_order` from per-pair stratum codes.
-
-    ``codes[pos]`` identifies pair ``pos``'s stratum (equal codes ⇔ equal
-    keys; ``-1`` ⇔ ``None``, dropped).  Reproduces the dict-based version
-    exactly: strata in order of first appearance, positions ascending within
-    a stratum, each stratum shuffled by ``_shuffle_order`` with the shared
-    ``rng`` in that same order (so the generator advances identically), then
-    round-robin interleaved — i.e. ordered by (rank within stratum, stratum).
-    Used when the ``stratify_fn`` exposes ``batch_codes(pool, ii, jj)``,
-    replacing one Python call per valid pair (millions on a large pool).
-    """
-    pos = np.flatnonzero(codes >= 0)
-    if pos.size == 0:
-        empty = np.array([], dtype=int)
-        return ii_all[empty], jj_all[empty]
-    _, first, inv = np.unique(codes[pos], return_index=True, return_inverse=True)
-    insertion = np.empty(first.size, dtype=np.int64)
-    insertion[np.argsort(first, kind="stable")] = np.arange(first.size)
-    stratum = insertion[inv.ravel()]                 # insertion-order stratum id
-    grouped = pos[np.argsort(stratum, kind="stable")]  # by stratum, pos ascending
-    sizes = np.bincount(stratum, minlength=first.size)
-    bounds = np.concatenate(([0], np.cumsum(sizes)))
-    for g in range(first.size):
-        lo, hi = bounds[g], bounds[g + 1]
-        if hi - lo > 1:
-            grouped[lo:hi] = grouped[lo:hi][_shuffle_order(hi - lo, rng)]
-    rank = np.arange(grouped.size) - np.repeat(bounds[:-1], sizes)
-    strat_sorted = np.repeat(np.arange(first.size), sizes)
-    order = grouped[np.lexsort((strat_sorted, rank))]
     return ii_all[order], jj_all[order]
 
 
@@ -327,7 +288,7 @@ class ANDComposer:
         max_pairs: Optional[int] = None,
         max_triples: Optional[int] = None,
         triple_third_filter: Optional[Callable[[RawEvent, RawEvent, RawEvent], bool]] = None,
-        pair_mask_fn: Optional[Callable[[list[RawEvent]], np.ndarray]] = None,
+        pair_strata_fn: Optional[Callable[[list[RawEvent]], PairStrata]] = None,
     ) -> list[RawEvent]:
         """Generate valid AND compositions and return those passing the gate.
 
@@ -467,17 +428,17 @@ class ANDComposer:
             (each seed pair's ``valid_k`` is still shuffled by
             ``_shuffle_order`` alone) — only which pairs become seeds, and in
             what order, is affected.
-        pair_mask_fn : callable or None, keyword-only
-            Restricts which pairs are *listed* at all (issue #325).
-            ``pair_mask_fn(pool)`` returns a symmetric boolean
-            ``(n_pool, n_pool)`` matrix; a pair whose entry is ``False`` is
-            never enumerated, so it costs no memory — unlike a pair dropped
-            by ``stratify_fn`` returning ``None``, whose indices and stratum
-            code are materialized first. When the excluded pairs are exactly
-            (a subset of) those ``stratify_fn`` drops, the output is
-            identical, order included. Applies to pair formation only: a
-            triple's third component is still searched over the whole pool.
-            ``None`` (default) lists every structurally valid pair.
+        pair_strata_fn : callable or None, keyword-only
+            Array counterpart of ``stratify_fn`` for large pools (issue
+            #327): ``pair_strata_fn(pool)`` returns a
+            :class:`~forgedge.event_discovery.pair_windows.PairStrata`, i.e.
+            which pairs to list and each one's stratum as per-event codes.
+            Pairs are evaluated in exactly the order an equivalent
+            ``stratify_fn`` would give, but the full pair list is never
+            built, so memory does not grow with the number of pairs. Applies
+            to pair formation only: a triple's third component is still
+            searched over the whole pool. Mutually exclusive with
+            ``stratify_fn``.
         max_pairs, max_triples : int or None, keyword-only
             Override ``_MAX_PAIRS``/``_MAX_TRIPLES`` for this call. ``None``
             (default) keeps today's module-level caps (2000 / 500). A
@@ -517,6 +478,8 @@ class ANDComposer:
             returned.  When *gate* is ``None``, all volume-passing events are
             returned with ``gate_result.passed=False``.
         """
+        if stratify_fn is not None and pair_strata_fn is not None:
+            raise ValueError("stratify_fn and pair_strata_fn are mutually exclusive")
         if not passing_events or max_components < 2:
             return []
 
@@ -542,30 +505,43 @@ class ANDComposer:
 
         one_hot = _build_one_hot_f32(month_index, n_total_months)
         month_counts = _MonthCounter(month_index, n_total_months, one_hot)
-        bool_matrix = np.stack(
-            [ev.series.fillna(0).values.astype(np.uint8) for ev in pool]
-        )  # (n_pool, n_rows)
-        # Only materialized to support max_constituent_jaccard (#230); the
-        # per-pair sum it enables costs nothing extra there (reuses the Pass 1
-        # intersection count), but this reduction itself is O(n_pool x n_rows)
-        # so it's cheap regardless of whether the filter is active.
-        row_sums = bool_matrix.sum(axis=1).astype(np.float64)
-        n_rows = bool_matrix.shape[1]
         # Bit-packed evaluation (64 bars per word) whenever it applies:
         # chronological month blocks and an episode look-back under 64 bars.
         # Same exact integer statistics as the dense path, ~8x less memory
         # traffic per chunk (see bitpack.py).
         packed = None
         packed_months = None
-        if (_USE_PACKED and month_counts.blocks is not None
-                and max(int(p.episode_gap), 0) + 1 < 64):
-            packed = pack_rows(bool_matrix)
+        bool_matrix = None
+        use_packed = (_USE_PACKED and month_counts.blocks is not None
+                      and max(int(p.episode_gap), 0) + 1 < 64)
+        # Built a block of events at a time: the dense (n_pool, n_rows) matrix
+        # is hundreds of MB on long 1H histories and only the dense path
+        # needs it (#327).
+        dense_blocks, packed_blocks, sums = [], [], []
+        for start in range(0, len(pool), _ACTIVATION_BLOCK):
+            block = np.stack([
+                ev.series.fillna(0).values.astype(np.uint8)
+                for ev in pool[start:start + _ACTIVATION_BLOCK]
+            ])
+            sums.append(block.sum(axis=1))
+            if use_packed:
+                packed_blocks.append(pack_rows(block))
+            else:
+                dense_blocks.append(block)
+        n_rows = block.shape[1]
+        # Only used by max_constituent_jaccard (#230), but cheap regardless.
+        row_sums = np.concatenate(sums).astype(np.float64)
+        if use_packed:
+            packed = np.concatenate(packed_blocks)
             packed_months = PackedMonthCounter(
                 month_counts.blocks[0], month_counts.blocks[1], n_rows, n_total_months,
             )
+        else:
+            bool_matrix = np.concatenate(dense_blocks)     # (n_pool, n_rows)
+        del dense_blocks, packed_blocks, block
         # Bounded against n_rows so a full chunk's worst-case episode-mode
         # computation can't OOM regardless of dataset length (#228).
-        chunk_size = _pair_chunk_size(bool_matrix.shape[1])
+        chunk_size = _pair_chunk_size(n_rows)
         # Reused (state advances) across the pair loop and every triple
         # seed's third-candidate shuffle below — deterministic given the
         # fixed seed and the fixed call order for a given input (#230).
@@ -574,18 +550,30 @@ class ANDComposer:
         pairs: list[RawEvent] = []
         triples: list[RawEvent] = []
 
-        valid_mask = _validity_mask(pool)
-        # valid_mask itself stays unrestricted: the triple search below reads it.
-        pair_valid = valid_mask if pair_mask_fn is None else valid_mask & pair_mask_fn(pool)
-        ii_all, jj_all = np.where(np.triu(pair_valid, k=1))
-        del pair_valid
-        if stratify_fn is None:
-            n_pairs = len(ii_all)
-            pair_perm = _shuffle_order(n_pairs, shuffle_rng)
-            ii_all, jj_all = ii_all[pair_perm], jj_all[pair_perm]
+        if pair_strata_fn is not None:
+            # Same order as the stratify_fn branch, never listing every pair
+            # (#327).
+            validity = PairValidity(pool)
+            valid_row = validity.row
+            pair_chunks = rechunk(
+                iter_stratified_pairs(
+                    validity, pair_strata_fn(pool), shuffle_rng, _shuffle_order),
+                chunk_size,
+            )
         else:
-            ii_all, jj_all = _stratified_pair_order(pool, ii_all, jj_all, stratify_fn, shuffle_rng)
-        n_pairs = len(ii_all)
+            valid_mask = _validity_mask(pool)
+            valid_row = valid_mask.__getitem__
+            ii_all, jj_all = np.where(np.triu(valid_mask, k=1))
+            if stratify_fn is None:
+                pair_perm = _shuffle_order(len(ii_all), shuffle_rng)
+                ii_all, jj_all = ii_all[pair_perm], jj_all[pair_perm]
+            else:
+                ii_all, jj_all = _stratified_pair_order(
+                    pool, ii_all, jj_all, stratify_fn, shuffle_rng)
+            pair_chunks = (
+                (ii_all[k:k + chunk_size], jj_all[k:k + chunk_size])
+                for k in range(0, len(ii_all), chunk_size)
+            )
 
         vol_passing_ii: list[int] = []
         vol_passing_jj: list[int] = []
@@ -593,12 +581,9 @@ class ANDComposer:
         # ----------------------------------------------------------------
         # Pair enumeration — two-pass: cheap volume filter, then matmul
         # ----------------------------------------------------------------
-        for chunk_start in range(0, n_pairs, chunk_size):
+        for ii, jj in pair_chunks:
             if len(pairs) >= effective_max_pairs:
                 break
-            chunk_end = min(chunk_start + chunk_size, n_pairs)
-            ii = ii_all[chunk_start:chunk_end]
-            jj = jj_all[chunk_start:chunk_end]
 
             # Pass 1: cheap uint8 AND + activation count
             if packed is not None:
@@ -701,7 +686,7 @@ class ANDComposer:
                     and_ij = bool_matrix[idx_a] & bool_matrix[idx_b]  # (n_rows,)
 
                 # k > idx_b ensures unique triples (seed enumerated as i < j)
-                valid_k = np.where(valid_mask[idx_a] & valid_mask[idx_b])[0]
+                valid_k = np.where(valid_row(idx_a) & valid_row(idx_b))[0]
                 valid_k = valid_k[valid_k > idx_b]
                 if len(valid_k) == 0:
                     continue

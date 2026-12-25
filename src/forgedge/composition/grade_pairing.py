@@ -40,8 +40,8 @@ this:
   sampling of the same size, the same "single dominant component" failure
   mode issue #230 already had to fix once for the raw pair-index shuffle.
   Stratifying **within** each grade stratum's own ``compose()`` call by
-  ``(source_feature_a, source_feature_b)`` — reusing
-  ``ANDComposer.compose()``'s existing ``stratify_fn`` hook, unmodified —
+  ``(source_feature_a, source_feature_b)`` — through
+  ``ANDComposer.compose()``'s ``pair_strata_fn`` hook —
   fixes this the same way #230 fixed root-index domination: round-robin
   across feature-pair groups before the per-stratum cap is reached, so a
   single feature combination's threshold variants can no longer crowd out
@@ -82,6 +82,7 @@ from ..event_discovery.and_composer import ANDComposer, raw_event_from_candidate
 from ..event_discovery.consistency_gate import ConsistencyGate
 from ..event_discovery.discovery import raw_event_to_candidate
 from ..event_discovery.models import EventCandidate, RawEvent
+from ..event_discovery.pair_windows import PairStrata
 
 __all__ = ["GradePairingConfig", "grade_guided_compose"]
 
@@ -110,11 +111,10 @@ class GradePairingConfig:
         Same-grade pairs follow the same rule (issue #325): ``X_same`` is
         composed only if ``X`` appears in its own row, so ``{"A": ("B",)}``
         composes A-B but not A-A. The default has no ``"D"`` row, hence no
-        D-D pairs; add ``"D": ("D",)`` to compose them. Mind the memory: a
-        same-grade stratum lists all ``n * (n - 1) / 2`` pairs of its grade
-        whatever ``per_stratum_pair_cap`` is, at roughly 110 bytes each —
-        ~5 GB for the 9,207 D events of a daily BTCEUR table. The same cost
-        applies to any grade that grows as large.
+        D-D pairs; add ``"D": ("D",)`` to compose them. A stratum's pairs are
+        counted in full whatever the cap is, so a large grade costs time
+        (~10 s for the 42 million D-D pairs of a daily BTCEUR table) but not
+        memory: they are read in windows, never listed at once (issue #327).
 
         Governs pairs only: a triple's third component may always carry the
         seed pair's root grade, listed in its own row or not.
@@ -219,20 +219,6 @@ def _describe_strata(
     return msg
 
 
-def _pair_matches_stratum(ga: str, gb: str, grades: FrozenSet[str]) -> bool:
-    """Does a pair graded ``(ga, gb)`` belong to this ``grades`` stratum?
-
-    A same-grade stratum (``len(grades) == 1``) needs both sides equal to
-    that grade; an adjacent-grade stratum (``len(grades) == 2``) needs one
-    side each — excluding a same-grade pair, which belongs to its own
-    ``X_same`` stratum instead.
-    """
-    if len(grades) == 1:
-        g = next(iter(grades))
-        return ga == g and gb == g
-    return {ga, gb} == set(grades)
-
-
 def _stratum_root(grades: FrozenSet[str]) -> str:
     """The stratum's root grade: the single grade itself for a same-grade
     stratum, otherwise the alphabetically-first (better) of the two."""
@@ -269,7 +255,7 @@ def grade_guided_compose(
     one independent ``ANDComposer.compose()`` call per grade stratum
     (:func:`_enumerate_strata`). Within each stratum's own call, pairs are
     additionally stratified by their two source features
-    (``ANDComposer.compose()``'s ``stratify_fn`` hook, unmodified) so the
+    (``ANDComposer.compose()``'s ``pair_strata_fn`` hook) so the
     per-stratum cap is spent across distinct feature combinations before a
     single combination's threshold variants can dominate it — the same
     round-robin-over-concatenation fix issue #230 made for the raw pair
@@ -353,7 +339,7 @@ def grade_guided_compose(
         # triple search only ever looks within the *same* pool array passed
         # to this compose() call -- see and_composer.py's valid_k lookup).
         # Pair formation itself stays restricted to `grades` via
-        # feature_pair_stratify below, so this extension never lets a
+        # pair_strata below, so this extension never lets a
         # mismatched pair (e.g. A-B) slip into the "A_same" stratum's own
         # pair output.
         pool_grades = grades | _reachable_from_root(config, root) if config.max_components >= 3 else grades
@@ -367,62 +353,23 @@ def grade_guided_compose(
         if config.max_components >= 3:
             triple_cap = config.exhaustive_safety_cap if exhaustive else config.per_stratum_triple_cap
 
-        def feature_pair_stratify(
-            a: RawEvent, b: RawEvent, _grades: FrozenSet[str] = grades,
-        ) -> Optional[str]:
-            ga, gb = grade_of.get(id(a)), grade_of.get(id(b))
-            if ga is None or gb is None or not _pair_matches_stratum(ga, gb, _grades):
-                return None
-            return "|".join(sorted((a.component.source_feature, b.component.source_feature)))
-
-        def _batch_codes(pool_, ii, jj, _grades: FrozenSet[str] = grades):
-            """Vectorized ``feature_pair_stratify`` over pairs ``(ii, jj)``:
-            an int code per pair (equal codes ⇔ equal keys, -1 ⇔ None)."""
-            g_code = {g: c for c, g in enumerate(sorted({*grade_of.values()}))}
-            gr = np.array([g_code.get(grade_of.get(id(r)), -1) for r in pool_], dtype=np.int64)
-            names = [r.component.source_feature for r in pool_]
-            uniq = sorted(set(names))
-            rank_of = {nm: k for k, nm in enumerate(uniq)}
-            fr = np.array([rank_of[nm] for nm in names], dtype=np.int64)
-            ga, gb = gr[ii], gr[jj]
-            gl = sorted(g_code[g] for g in _grades if g in g_code)
-            if len(_grades) == 1:
-                match = (ga == gl[0]) & (gb == gl[0]) if gl else np.zeros(len(ii), bool)
-            elif len(gl) == 2:
-                match = ((ga == gl[0]) & (gb == gl[1])) | ((ga == gl[1]) & (gb == gl[0]))
-            else:
-                match = np.zeros(len(ii), bool)
-            match &= (ga >= 0) & (gb >= 0)
-            lo = np.minimum(fr[ii], fr[jj])
-            hi = np.maximum(fr[ii], fr[jj])
-            pid = lo * len(uniq) + hi
-            codes = np.full(len(ii), -1, dtype=np.int64)
-            if match.any():
-                # Map each distinct (lo, hi) to its exact string key, so keys
-                # that collide as strings collide as codes too.
-                up, inv = np.unique(pid[match], return_inverse=True)
-                keys = ["|".join((uniq[int(u) // len(uniq)], uniq[int(u) % len(uniq)])) for u in up]
-                kidx = {}
-                key_code = np.array([kidx.setdefault(k, len(kidx)) for k in keys], dtype=np.int64)
-                codes[match] = key_code[inv.ravel()]
-            return codes
-
-        feature_pair_stratify.batch_codes = _batch_codes
-
-        def _stratum_pair_mask(pool_, _grades: FrozenSet[str] = grades) -> np.ndarray:
-            """Matrix form of ``_pair_matches_stratum`` over the pool, so
-            pairs of other strata are never listed (#325): a mixed stratum's
-            pool holds both grades, and their same-grade pairs can outnumber
-            the wanted ones by orders of magnitude."""
-            gr = np.array([grade_of[id(r)] for r in pool_])
-            in_lo, in_hi = gr == min(_grades), gr == max(_grades)
-            return (in_lo[:, None] & in_hi[None, :]) | (in_hi[:, None] & in_lo[None, :])
+        def pair_strata(pool_: List[RawEvent], _grades: FrozenSet[str] = grades) -> PairStrata:
+            """One side per grade of this stratum (both in it when same-grade:
+            other grades in the pool are there only as third components),
+            stratified by the pair of source features."""
+            names = {nm: k for k, nm in enumerate(
+                sorted({r.component.source_feature for r in pool_}))}
+            return PairStrata(
+                label=np.array([names[r.component.source_feature] for r in pool_]),
+                group=np.array([ord(grade_of[id(r)]) for r in pool_]),
+                groups=(ord(min(_grades)), ord(max(_grades))),
+            )
 
         def triple_third_filter(
             a: RawEvent, b: RawEvent, c: RawEvent, _root: str = root,
         ) -> bool:
             # The seed pair (a, b) already matched this stratum's grades via
-            # feature_pair_stratify, so the root computed above applies.
+            # pair_strata, so the root computed above applies.
             g3 = grade_of.get(id(c))
             return g3 is not None and g3 in _reachable_from_root(config, _root)
 
@@ -431,12 +378,10 @@ def grade_guided_compose(
             pool, timestamps, max_components=config.max_components,
             gate=gate,
             pool_selector=lambda p: p,
-            stratify_fn=feature_pair_stratify,
+            pair_strata_fn=pair_strata,
             max_pairs=pair_cap,
             max_triples=triple_cap,
             triple_third_filter=triple_third_filter if config.max_components >= 3 else None,
-            # A pool holding only this stratum's one grade has nothing to exclude.
-            pair_mask_fn=_stratum_pair_mask if len(pool_grades) > 1 else None,
             max_constituent_jaccard=config.max_constituent_jaccard,
         ))
 

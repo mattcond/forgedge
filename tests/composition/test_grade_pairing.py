@@ -3,12 +3,10 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from forgedge.composition import GradePairingConfig, grade_guided_compose
 from forgedge.composition.grade_pairing import _describe_strata
 from forgedge.event_discovery import and_composer
-from forgedge.event_discovery.and_composer import ANDComposer
 from forgedge.event_discovery.consistency_gate import ConsistencyGate, _build_month_index
 from forgedge.event_discovery.models import (
     ActivationStats,
@@ -654,45 +652,21 @@ class TestSameGradeStrataFollowAdjacency:
             "pairs for D (not listed in its own adjacency row)")
 
 
-class TestPairMaskOnlySavesMemory:
-    """#325, point 2: pairs outside the stratum are not listed at all, with
-    the same composed events in the same order as when they were dropped later."""
+class TestMixedStrataListOnlyTheirPairs:
+    """#325, point 2 — kept by #327's windows: a mixed stratum never lists the
+    same-grade pairs of its pool."""
 
-    @pytest.mark.parametrize("max_components", [2, 3])
-    @pytest.mark.parametrize("pair_cap,safety_cap", [(3, 4), (100, 20000)])
-    def test_identical_with_and_without_mask(self, monkeypatch, max_components, pair_cap, safety_cap):
-        candidates, contracts, ts, gate = _graded_pool({"A": 3, "B": 4, "C": 4, "D": 5})
-        cfg = GradePairingConfig(
-            max_components=max_components, per_stratum_pair_cap=pair_cap,
-            per_stratum_triple_cap=pair_cap, exhaustive_safety_cap=safety_cap,
-        )
-        masks = []
-        original = ANDComposer.compose
-
-        def run(use_mask):
-            def compose(self, pool, *a, pair_mask_fn=None, **k):
-                masks.append(pair_mask_fn is not None)
-                return original(self, pool, *a, pair_mask_fn=pair_mask_fn if use_mask else None, **k)
-            monkeypatch.setattr(ANDComposer, "compose", compose)
-            return grade_guided_compose(candidates, contracts, ts, cfg, gate)
-
-        with_mask, without = run(True), run(False)
-        assert any(masks), "mixed strata must pass a mask"
-        assert [c.expression for c in with_mask] == [c.expression for c in without]
-        for a, b in zip(with_mask, without):
-            pd.testing.assert_series_equal(a.event_series, b.event_series)
-        if max_components == 3:
-            assert any(len(c.components) == 3 for c in with_mask)
-
-    def test_mixed_stratum_lists_only_cross_grade_pairs(self, monkeypatch):
+    def test_only_cross_grade_pairs(self, monkeypatch):
         candidates, contracts, ts, gate = _graded_pool({"C": 4, "D": 9})
         listed = []
-        original = and_composer._stratified_pair_order
+        original = and_composer.iter_stratified_pairs
 
-        def spy(pool, ii, jj, *a):
-            listed.append(len(ii))
-            return original(pool, ii, jj, *a)
-        monkeypatch.setattr(and_composer, "_stratified_pair_order", spy)
+        def spy(*args):
+            listed.append(0)
+            for ii, jj in original(*args):
+                listed[-1] += len(ii)
+                yield ii, jj
+        monkeypatch.setattr(and_composer, "iter_stratified_pairs", spy)
         grade_guided_compose(candidates, contracts, ts, GradePairingConfig(), gate)
         assert listed == [4 * 3 // 2, 4 * 9]   # C_same, C_D
 
