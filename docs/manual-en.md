@@ -2505,7 +2505,7 @@ Split by data type, because the two halves of this question have different answe
 Because it's hourly-calibrated by design, and `forge()` (not `AlphaConfig` itself) substitutes a daily-calibrated grid for you automatically when `timeframe` is a day or slower (§7, §9, §14). Constructing `AlphaDiscovery` directly bypasses that substitution.
 
 **Is the output of `forge()` deterministic?**
-Given the same input DataFrame and the same configuration, yes — there's no randomness in Event/Alpha/Rule Discovery's own logic. `RotationCalibrator` (not the default `FastRotationNull`, which is exact/exhaustive) uses a seeded RNG (`RotationConfig.seed`, default `20260624`) for its sampled draws, so it too is reproducible given the same seed.
+Given the same input DataFrame, configuration and version, yes, including across separate Python processes, whatever `PYTHONHASHSEED` is (versions up to 0.4.0 depended on it, see §21) — there's no randomness in Event/Alpha/Rule Discovery's own logic. `RotationCalibrator` (not the default `FastRotationNull`, which is exact/exhaustive) uses a seeded RNG (`RotationConfig.seed`, default `20260624`) for its sampled draws, so it too is reproducible given the same seed.
 
 **Does `forgedge` persist anything between runs?**
 No — explicitly and by design (§14's anti-goals, §19). Every `forge()` call is a pure function of its input; persistence is entirely your application's responsibility.

@@ -2,14 +2,15 @@
 
 Iterating a ``set`` of strings gives a different order in every process, and
 that order used to reach ``event_id`` and the pairs composed under a cap.  Within
-one process the order is stable, so the first test compares two processes; the
-second one forbids the pattern in the package source.
+one process the order is stable, so the first tests compare two processes; the
+static check forbids the pattern in the package source.
 """
 from __future__ import annotations
 
 import ast
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +20,9 @@ import pytest
 import forgedge
 
 _PACKAGE = Path(forgedge.__file__).parent
+_FIXTURE = Path(__file__).parent / "fixtures" / "ADA_1D_TRAIN.parquet"
 
+# Synthetic, multi-timeframe, tight caps, triples, through Rule Discovery.
 _PIPELINE = '''
 import json, sys, warnings
 from dataclasses import asdict
@@ -70,31 +73,104 @@ json.dump({
 '''
 
 
-@pytest.mark.slow
-def test_forge_is_identical_across_hash_seeds(tmp_path):
-    from forgedge.kpi_builder import INDICATORS
+# Real data, default preset: also pins the rotation null and tippett_p.
+_ADA_SCRIPT = """
+import hashlib, json, sys, warnings
+warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd
+from forgedge import forge
+from forgedge.presets import forge_preset
 
-    script = tmp_path / "pipeline.py"
-    script.write_text(_PIPELINE.replace("DISABLED", repr(sorted(INDICATORS))))
+ed, ac, _ = forge_preset("balanced", "1D", asset="ADA")
+r = forge(pd.read_parquet(sys.argv[2]), asset="ADA", timeframe="1D",
+          event_discovery_config=ed, alpha_config=ac,
+          run_rule_discovery=False, run_registry=False, progress=False)
+json.dump({
+    "n_singles": len(r.grading_candidates),
+    "candidates": [
+        [c.event_id, c.expression,
+         hashlib.md5(np.asarray(c.event_series, dtype=float).tobytes()).hexdigest()]
+        for c in r.candidates
+    ],
+    "rotation_p": [repr(c.rotation_p) for c in r.contracts],
+    "null_arrays": {k: [repr(float(x)) for x in v]
+                    for k, v in r.calibration.null_arrays.items()},
+    "tippett_p": repr(r.calibration.tippett_p),
+}, open(sys.argv[1], "w"))
+"""
+
+# Several keys per family: with a single one (as in the ADA fixture) there is
+# no order to get wrong.
+_FEATURES_SCRIPT = """
+import json, sys
+import numpy as np, pandas as pd
+from forgedge.event_discovery.classifier import TypeClassifier
+from forgedge.event_discovery.feature_generator import FeatureGenerator
+
+names = ["close", "high", "low", "open", "volume"]
+for f, s in [(5, 35), (8, 17), (12, 26), (19, 39), (24, 52)]:
+    names += [f"close_macd_{f:02d}_{s}", f"close_macd_{f:02d}_{s}_signal_09"]
+for w in (10, 20, 30, 50, 100):
+    names += [f"close_bb_lower_{w}", f"close_bb_upper_{w}",
+              f"close_min_{w}", f"close_max_{w}"]
+rng = np.random.default_rng(0)
+df = pd.DataFrame({n: rng.uniform(1, 2, 60) for n in names})
+extended, meta = FeatureGenerator().generate(df, TypeClassifier().fit(df))
+json.dump({"columns": list(extended.columns), "meta": list(meta)}, open(sys.argv[1], "w"))
+"""
+
+
+def _run_per_seed(tmp_path, script, *args, seeds=("1", "2")):
+    """Run ``script`` once per hash seed, concurrently (the seed is only read
+    at interpreter startup); return the JSON each one wrote to ``argv[1]``."""
+    path = tmp_path / "script.py"
+    path.write_text(script)
     procs = []
-    for seed in ("1", "2"):
+    for seed in seeds:
         env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONPATH=str(_PACKAGE.parent),
                    OMP_NUM_THREADS="1")
         procs.append(subprocess.Popen(
-            [sys.executable, str(script), str(tmp_path / f"{seed}.json")], env=env,
+            [sys.executable, str(path), str(tmp_path / f"{seed}.json"), *args], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
     for p in procs:
         out, _ = p.communicate(timeout=600)
         assert p.returncode == 0, out[-3000:]
-    a, b = (json.loads((tmp_path / f"{s}.json").read_text()) for s in ("1", "2"))
+    return [json.loads((tmp_path / f"{s}.json").read_text()) for s in seeds]
 
+
+def _assert_same(a, b):
+    for key in a:
+        assert a[key] == b[key], f"{key} depend on PYTHONHASHSEED"
+
+
+def test_feature_generator_is_identical_across_hash_seeds(tmp_path):
+    a, b = _run_per_seed(tmp_path, _FEATURES_SCRIPT)
+    for pattern in (r"ratio_close_macd\d+_\d+_signal", r"bb_pct_b_close_\d+",
+                    r"pos_close_range\d+"):
+        assert sum(bool(re.fullmatch(pattern, c)) for c in a["columns"]) == 5, (
+            f"input must yield several {pattern} features for order to matter")
+    _assert_same(a, b)
+
+
+@pytest.mark.slow
+def test_ada_candidates_and_null_are_identical_across_hash_seeds(tmp_path):
+    a, b = _run_per_seed(tmp_path, _ADA_SCRIPT, str(_FIXTURE))
+    assert len(a["candidates"]) > a["n_singles"], "fixture must produce composed events"
+    assert a["null_arrays"], "the fast rotation null must have run"
+    _assert_same(a, b)
+
+
+@pytest.mark.slow
+def test_forge_is_identical_across_hash_seeds(tmp_path):
+    from forgedge.kpi_builder import INDICATORS
+
+    a, b = _run_per_seed(tmp_path, _PIPELINE.replace("DISABLED", repr(sorted(INDICATORS))))
     expressions = [e for _, e in a["candidates"]]
     assert {e.count(" AND ") for e in expressions} == {0, 1, 2}, "need singles, pairs, triples"
     for family in ("bb_pct_b_", "pos_", "_SUC1W"):
         assert any(family in e for e in expressions), f"fixture must cover {family}"
     assert a["responses"]
-    for key in a:
-        assert a[key] == b[key], f"{key} depend on PYTHONHASHSEED"
+    _assert_same(a, b)
 
 
 # ── Static check ─────────────────────────────────────────────────────────
