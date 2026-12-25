@@ -1,4 +1,5 @@
 """Tests for forgedge.composition.grade_pairing (issue #254, Phases 2 and 4)."""
+import itertools
 from types import SimpleNamespace
 
 import numpy as np
@@ -352,7 +353,7 @@ class TestGradeGuidedCompose:
 
 class TestGradeGuidedComposeTriples:
     """max_components=3 (issue #254 Phase 4): triple composition keyed on
-    the seed pair's root grade, not just pairwise structural admissibility."""
+    the grades of the seed pair, not just pairwise structural admissibility."""
 
     def test_max_components_2_produces_no_triples_by_default(self):
         """Phase 4 is opt-in -- a pool that COULD produce triples must not,
@@ -393,16 +394,16 @@ class TestGradeGuidedComposeTriples:
         composed = grade_guided_compose(candidates, contracts, ts, config, gate)
 
         triples = [ev for ev in composed if len(ev.components) == 3]
-        assert triples, "the A-A-B triple must survive composition (root=A admits B)"
+        assert triples, "the A-A-B triple must survive composition (A-A and A-B are allowed)"
         grade_of_expr = _grade_lookup_by_expression(candidates, contracts)
         for ev in triples:
             grades = tuple(sorted(grade_of_expr[c.expression] for c in ev.components))
             assert grades == ("A", "A", "B")
 
-    def test_triple_third_component_is_constrained_by_the_root_grade(self):
-        """A third component reachable from neither seed member under the
-        adjacency scheme's ROOT-grade relation must never appear, even when
-        the underlying 3-way AND would otherwise pass the gate easily."""
+    def test_triple_third_component_is_constrained_by_the_seed_grades(self):
+        """A third component not allowed with the seeds under the adjacency
+        scheme must never appear, even when the underlying 3-way AND would
+        otherwise pass the gate easily."""
         gate, ts, month_idx, n_months = _gate_and_ts()
         rng = np.random.default_rng(254)
         n = len(ts)
@@ -413,8 +414,8 @@ class TestGradeGuidedComposeTriples:
             _candidate("EVT-a1", "feat_a1", s_a1, gate, month_idx, n_months),
             _candidate("EVT-d0", "feat_d0", s_d0, gate, month_idx, n_months),
         ]
-        # root of the (A, A) seed pair is "A"; "D" is unreachable from "A"
-        # under the default adjacency (only B is) -- fixture setup deliberately
+        # A-D is not an allowed pair under the default adjacency (only A-A
+        # and A-B are, for A) -- fixture setup deliberately
         # gives the D event strong 3-way overlap so a false negative here
         # would be a filter bug, not a fixture that never had a chance.
         contracts = [_contract("EVT-a0", "A"), _contract("EVT-a1", "A"), _contract("EVT-d0", "D")]
@@ -424,7 +425,7 @@ class TestGradeGuidedComposeTriples:
 
         triples = [ev for ev in composed if len(ev.components) == 3]
         assert triples == [], (
-            "an A-A-D triple must never form: D is not reachable from root grade A"
+            "an A-A-D triple must never form: A-D is not an allowed pair"
         )
 
     def test_no_duplicate_triple_constituent_sets(self):
@@ -650,6 +651,55 @@ class TestSameGradeStrataFollowAdjacency:
         assert msg == (
             "grades A=3, C=3, D=4; strata A_same, C_same, C_D; no same-grade "
             "pairs for D (not listed in its own adjacency row)")
+
+
+class TestTriplesNeedAllThreePairsAllowed:
+    """#326: a triple is composed iff ``adjacency`` allows each of its pairs."""
+
+    CAPS = dict(max_components=3, per_stratum_pair_cap=10**6, per_stratum_triple_cap=10**6,
+                exhaustive_safety_cap=10**6)
+
+    @staticmethod
+    def _by_size(composed):
+        sets = [frozenset(c.expression for c in ev.components) for ev in composed]
+        assert len(sets) == len(set(sets)), "no constituent set twice"
+        return {n: {s for s in sets if len(s) == n} for n in (2, 3)}
+
+    def test_every_adjacency_over_three_grades(self):
+        candidates, contracts, ts, gate = _graded_pool({"A": 3, "B": 3, "C": 3})
+        grade = _grade_lookup_by_expression(candidates, contracts)
+
+        def compose(adjacency):
+            return self._by_size(grade_guided_compose(
+                candidates, contracts, ts, GradePairingConfig(adjacency=adjacency, **self.CAPS), gate))
+
+        rows = [c for k in range(4) for c in itertools.combinations("ABC", k)]
+        # Everything allowed: every composition the gate lets through.
+        universe = compose({g: ("A", "B", "C") for g in "ABC"})
+        assert len(universe[2]) == 36 and len(universe[3]) > 60, "fixture must compose freely"
+        for a, b, c in itertools.product(rows, repeat=3):
+            adjacency = {"A": a, "B": b, "C": c}
+
+            def allowed(members):
+                return all(
+                    grade[y] in adjacency[grade[x]] or grade[x] in adjacency[grade[y]]
+                    for x, y in itertools.combinations(members, 2))
+            got = compose(adjacency)
+            for n in (2, 3):
+                assert got[n] == {m for m in universe[n] if allowed(m)}, (adjacency, n)
+
+    def test_default_composes_c_c_d_but_not_c_d_d(self):
+        candidates, contracts, ts, gate = _graded_pool({"C": 4, "D": 4})
+        grade = _grade_lookup_by_expression(candidates, contracts)
+
+        def triples(config):
+            composed = self._by_size(grade_guided_compose(candidates, contracts, ts, config, gate))
+            return {"".join(sorted(grade[e] for e in t)) for t in composed[3]}
+        default = GradePairingConfig(**self.CAPS)
+        assert triples(default) == {"CCC", "CCD"}
+        with_d = {**default.adjacency, "D": ("D",)}
+        assert triples(GradePairingConfig(adjacency=with_d, **self.CAPS)) == {
+            "CCC", "CCD", "CDD", "DDD"}
 
 
 class TestMixedStrataListOnlyTheirPairs:

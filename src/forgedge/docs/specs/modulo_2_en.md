@@ -440,9 +440,8 @@ read off `GradePairingConfig.adjacency` (default `A<->{A,B}`, `B<->{B,C}`,
 `C<->{C,D}` — `D` is never a root, only ever reached as `C`'s partner).
 A same-grade pair `X`-`X` is composed only if `X` is listed in its own row, so
 `D`-`D` pairs are off by default (add `"D": ("D",)` to compose them).
-A triple's third component is constrained by the seed pair's own *root*
-grade (the alphabetically-first, better of the two), via the same
-adjacency relation. `per_stratum_pair_cap`/`per_stratum_triple_cap` give
+A triple is composed only if all three of its pairs are allowed (issue #326):
+by default `C`-`C`-`D` is, `C`-`D`-`D` is not. `per_stratum_pair_cap`/`per_stratum_triple_cap` give
 each grade stratum a guaranteed minimum representation, round-robin
 interleaved rather than concatenated-then-truncated — the fix for the
 under-sampling bug a flat shared cap would otherwise reproduce (a small

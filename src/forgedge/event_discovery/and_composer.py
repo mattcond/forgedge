@@ -456,10 +456,9 @@ class ANDComposer:
             pool[k])`` is called once per structurally-valid third candidate
             of each seed pair; a third failing the filter (returning falsy)
             is dropped before the shuffle, exactly like ``stratify_fn``
-            returning ``None`` drops a pair. A caller building a grade-guided
-            triple policy would key this off the seed pair's root grade, not
-            the third's own pairwise relation to each seed member
-            individually — see ``forgedge.composition.grade_guided_compose``.
+            returning ``None`` drops a pair. Grade-guided composition uses it
+            to require that the third be allowed with each seed member — see
+            ``forgedge.composition.grade_guided_compose``.
 
             Does not change which (seed-pair, third) triples are
             *structurally* reachable in the first place: a unique index

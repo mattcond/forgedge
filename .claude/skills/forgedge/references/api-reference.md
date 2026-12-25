@@ -766,9 +766,8 @@ grade_guided_compose(candidates, contracts, timestamps, config, gate) -> list[Ev
 Pairing scheme: same grade first, then adjacent grade via a root+partner
 read off `adjacency` (default A<->{A,B}, B<->{B,C}, C<->{C,D} — D is never a
 root, only ever reached as C's partner, and X-X pairs are composed only if X is
-in its own row, so no D-D by default, #325; a triple's third component is
-constrained by the seed pair's own *root* grade, the alphabetically-first
-of the two). `per_stratum_pair_cap`/`_triple_cap` are a guaranteed minimum
+in its own row, so no D-D by default, #325; a triple needs all three of its
+pairs allowed, so C-C-D but not C-D-D by default, #326). `per_stratum_pair_cap`/`_triple_cap` are a guaranteed minimum
 representation per stratum, round-robin interleaved — not a hard ceiling.
 Freshly composed candidates get new `event_id`s and are evaluated from
 scratch by M2's second pass — nothing is inherited from pass 1's grade or
