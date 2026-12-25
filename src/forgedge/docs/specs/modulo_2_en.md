@@ -439,8 +439,7 @@ Pairing scheme: same grade first, then adjacent grade via a root+partner
 read off `GradePairingConfig.adjacency` (default `A<->{A,B}`, `B<->{B,C}`,
 `C<->{C,D}` — `D` is never a root, only ever reached as `C`'s partner).
 A same-grade pair `X`-`X` is composed only if `X` is listed in its own row, so
-`D`-`D` pairs are off by default (add `"D": ("D",)` to compose them; a large
-`D` pool then costs several GB of memory).
+`D`-`D` pairs are off by default (add `"D": ("D",)` to compose them).
 A triple's third component is constrained by the seed pair's own *root*
 grade (the alphabetically-first, better of the two), via the same
 adjacency relation. `per_stratum_pair_cap`/`per_stratum_triple_cap` give

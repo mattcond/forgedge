@@ -3,9 +3,8 @@
 * bit-packed chunk evaluation vs the dense uint8 path (pairs, triples,
   Jaccard filter, gate=None, episode gaps);
 * contiguous-month counts vs the one-hot matmul;
-* vectorised stratified pair order (``batch_codes``) vs the per-pair
-  ``stratify_fn`` loop;
-* grade-guided composition end to end, vectorised vs per-pair strata.
+* grade-guided composition end to end, pairs read in windows (#327) vs the
+  full list ordered by the per-pair ``stratify_fn`` loop.
 """
 from __future__ import annotations
 
@@ -17,11 +16,11 @@ import pytest
 
 from forgedge.event_discovery import and_composer as acm
 from forgedge.event_discovery import bitpack as bp
+from forgedge.event_discovery import pair_windows as pw
 from forgedge.event_discovery.and_composer import (
     ANDComposer,
     _build_one_hot_f32,
     _MonthCounter,
-    _stratified_pair_order,
 )
 from forgedge.event_discovery.consistency_gate import ConsistencyGate
 from forgedge.event_discovery.models import EventComponent, GateParams, RawEvent
@@ -123,43 +122,39 @@ def test_popcount_fallback_matches(monkeypatch):
     np.testing.assert_array_equal(bp.popcount(w).astype(int), fast)
 
 
-def test_stratified_order_batch_codes_matches_loop():
-    rng = np.random.default_rng(5)
-    pool = list(range(60))
-    feats = rng.integers(0, 12, len(pool))
-    grade = rng.choice(["A", "B", "C", "X"], len(pool))
-    names = [f"f{v}" for v in feats]
+def _with_stratify_fn(monkeypatch):
+    """Make ``compose()`` take its ``stratify_fn`` branch (full pair list, one
+    Python call per pair) for the strata given as ``pair_strata_fn``."""
+    original = ANDComposer.compose
+    calls = []
 
-    def fn(a, b):
-        if grade[a] == "X" or grade[b] == "X" or grade[a] != grade[b]:
-            return None
-        return "|".join(sorted((names[a], names[b])))
+    def compose(self, events, *args, pair_strata_fn=None, pool_selector=None, **kw):
+        strata = pair_strata_fn(pool_selector(events))
+        position = {id(e): k for k, e in enumerate(events)}
+        wanted = tuple(sorted(strata.groups))
+        calls.append(wanted)
 
-    def batch(pool_, ii, jj):
-        keys = [fn(int(i), int(j)) for i, j in zip(ii, jj)]
-        code = {}
-        return np.array([-1 if k is None else code.setdefault(k, len(code)) for k in keys])
+        def stratify(a, b):
+            i, j = position[id(a)], position[id(b)]
+            if tuple(sorted((strata.group[i], strata.group[j]))) != wanted:
+                return None
+            return tuple(sorted((strata.label[i], strata.label[j])))
+        return original(self, events, *args, stratify_fn=stratify,
+                        pool_selector=pool_selector, **kw)
+    monkeypatch.setattr(ANDComposer, "compose", compose)
+    return calls
 
-    ii, jj = np.where(np.triu(np.ones((len(pool), len(pool)), bool), k=1))
-    perm = np.random.default_rng(9).permutation(len(ii))
-    ii, jj = ii[perm], jj[perm]
 
-    def plain(a, b):
-        return fn(a, b)
-
-    def vec(a, b):
-        return fn(a, b)
-    vec.batch_codes = batch
-
-    r1 = _stratified_pair_order(pool, ii, jj, plain, np.random.default_rng(7))
-    r2 = _stratified_pair_order(pool, ii, jj, vec, np.random.default_rng(7))
-    np.testing.assert_array_equal(r1[0], r2[0])
-    np.testing.assert_array_equal(r1[1], r2[1])
+def test_stratify_fn_and_pair_strata_fn_are_exclusive():
+    evs, ts = _events(n=200, k=4)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ANDComposer().compose(evs, ts, stratify_fn=lambda a, b: "x", pair_strata_fn=lambda p: None)
 
 
 def test_grade_guided_compose_vectorised_strata(monkeypatch):
-    """End to end: grade-guided composition with its vectorised strata equals
-    the per-pair path (batch_codes disabled)."""
+    """End to end: grade-guided composition reading pairs in windows (#327)
+    equals the full pair list ordered by the per-pair ``stratify_fn`` loop,
+    whether the caps stop it early or never bind."""
     from forgedge import AlphaConfig, AlphaDiscovery, DiscoveryConfig, EventDiscovery
     from forgedge.composition import GradePairingConfig, grade_guided_compose
     from test_m2_fft_reuse import _table
@@ -172,18 +167,21 @@ def test_grade_guided_compose_vectorised_strata(monkeypatch):
     ts = pd.Series(pd.to_datetime(df["open_dt"]).to_numpy())
     gate = ConsistencyGate(GateParams())
     for mc in (2, 3):
-        cfg = replace(GradePairingConfig(), max_components=mc)
-        fast = grade_guided_compose(cands, contracts, ts, cfg, gate)
-        monkeypatch.setattr(acm, "_stratified_pair_order_codes",
-                            lambda *a, **k: (_ for _ in ()).throw(AssertionError))
-        # Strip the fast path: stratify_fn without batch_codes.
-        real = acm._stratified_pair_order
-
-        def no_batch(pool, ii, jj, fn, rng):
-            plain = (lambda a, b: fn(a, b))
-            return real(pool, ii, jj, plain, rng)
-        monkeypatch.setattr(acm, "_stratified_pair_order", no_batch)
-        slow = grade_guided_compose(cands, contracts, ts, cfg, gate)
-        monkeypatch.undo()
-        assert [(c.expression, c.event_series.to_numpy().tobytes()) for c in fast] == \
-            [(c.expression, c.event_series.to_numpy().tobytes()) for c in slow]
+        for cap in (5, 10**6):
+            cfg = replace(GradePairingConfig(), max_components=mc, per_stratum_pair_cap=cap,
+                          per_stratum_triple_cap=min(cap, 200), exhaustive_safety_cap=min(cap, 2000),
+                          adjacency={**GradePairingConfig().adjacency, "D": ("D",)})
+            windows = grade_guided_compose(cands, contracts, ts, cfg, gate)
+            with monkeypatch.context() as m:
+                m.setattr(pw, "_BLOCK_CELLS", 1000)
+                m.setattr(pw, "_FIRST_WINDOW", 700)
+                m.setattr(pw, "_MAX_WINDOW", 5000)
+                small = grade_guided_compose(cands, contracts, ts, cfg, gate)
+            with monkeypatch.context() as m:
+                calls = _with_stratify_fn(m)
+                full = grade_guided_compose(cands, contracts, ts, cfg, gate)
+            assert calls, "the reference path must have run"
+            assert full
+            digest = [(c.expression, c.event_series.to_numpy().tobytes()) for c in full]
+            for other in (windows, small):
+                assert [(c.expression, c.event_series.to_numpy().tobytes()) for c in other] == digest
