@@ -106,7 +106,7 @@ Applica `RuleSpec.from_forge_result` (già esistente in `forgedge.rule_report`, 
 
 ### `kpi_recipe` — ricetta KPI minima per regola (#296)
 
-`minimal_kpi_recipe(candidate, kpi_config)` legge le colonne native che i componenti dell'evento usano (`source_cols`, o `source_feature` per arity-1 — esattamente ciò che legge `EventCandidate.apply`) e risale, per ciascuna non in `base_cols`, al passo `kpi_builder` che la produce: una voce di `kpi_config`, `candle_features()`, `pattern_features()`, il `color` di `build_features`, o un lag `lag_features()` (`{col}_prev_{NN}`) di uno di questi, ricorsivamente (lag-di-lag ordinati dopo il lag che leggono).
+`minimal_kpi_recipe(candidate, kpi_config)` legge le colonne native che i componenti dell'evento usano (`source_cols`, o `source_feature` per arity-1 — esattamente ciò che legge `EventCandidate.apply`) e risale, per ciascuna non in `base_cols`, al passo `kpi_builder` che la produce: una voce di `kpi_config`, `candle_features()`, `pattern_features()`, il `color` di `build_features`, `body_abs`, o un lag `lag_features()` (`{col}_prev_{NN}`) di uno di questi, ricorsivamente (lag-di-lag ordinati dopo il lag che leggono).
 
 *Perché qui e non su `EventCandidate`:* `event_discovery` non dipende da `kpi_builder` per scelta esplicita (commenti in `event_discovery/feature_generator.py`); risolvere una ricetta richiede di chiamare `build_features()`. `deployment` già dipende da tutto ciò che sta a monte ed è il punto di persistenza per-regola. `forgedge.playground` è stato scartato: il suo contratto è un `DataFrame` long-format, una ricetta è un dict annidato.
 
@@ -115,6 +115,8 @@ Applica `RuleSpec.from_forge_result` (già esistente in `forgedge.rule_report`, 
 *Verifica:* `verify_kpi_recipe()` rigioca l'evento sulla tabella ricostruita e su quella di riferimento e confronta le attivazioni per timestamp (NaN = inattivo, come l'AND della pipeline), riportando `n_mismatched_bars`/`first_mismatch_at`/`last_mismatch_at` invece del solo booleano. Nessuna finestra di warm-up euristica in v1: il chiamante passa `evaluation_mask` (o `export_rules(kpi_recipe_warmup_bars=...)`) quando la KPI Table di riferimento è stata costruita su uno storico più lungo di quello disponibile per ricostruirla. Misure e casi limite in `docs/specs/deployment_it.md`, §*Ricetta KPI minima*.
 
 *Fuori perimetro:* formule `CustomEvent`, colonne `regime` di M0, colonne non prodotte da `kpi_builder` — finiscono in `unresolved_columns`, `rebuild()` rifiuta la ricetta e la verifica la riporta come non riuscita. Mai indovinate.
+
+*Geometria e colonne proprie (#336):* un indicatore su `body` o `body_abs` si ricostruisce dalle sole candele; `rebuild()` ricalcola sempre la geometria da OHLC, anche se riceve una tabella che la contiene già, quindi la verifica non può risultare positiva grazie alla colonna precalcolata. Le colonne grezze proprie lette da un indicatore (per esempio `funding`) sono elencate in `extra_columns`: la ricetta è completa, ma `rebuild()` solleva `KeyError` se mancano dalle candele.
 
 ---
 

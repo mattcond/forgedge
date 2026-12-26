@@ -284,6 +284,11 @@ arity-1 components), from raw OHLC(V) candles.
   and lag spellings `lag_features()` never writes (`close_prev_2`).
   `rebuild()` refuses an incomplete recipe (`ValueError`);
   `verify_kpi_recipe()` reports it (`matches=False`, `error=...`).
+- **Your own raw columns → `extra_columns` (#336).** An indicator on e.g.
+  `funding` leaves the recipe complete, but `rebuild()` raises `KeyError` if
+  the candles lack the column.
+- **Candle geometry is always recomputed from OHLC (#336)**, for indicators on
+  `body`, `body_abs`, … too, even when the frame passed already carries it.
 
 **Warm-up.** `verify_kpi_recipe()` compares the event's activations bar by
 bar (by timestamp, NaN read as inactive) on the reference table vs on the

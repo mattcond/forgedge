@@ -1223,6 +1223,22 @@ Ciascuna è scale-free (un rapporto, non una quantità in unità di prezzo), qui
 
 Per costruzione `abs(body) + upper_wick + lower_wick == 1` su qualunque barra non piatta. Tutte e sei dividono per `(high − low)` (o per `prev_close` per `gap`), quindi una barra completamente piatta (`high == low`) o un close precedente pari a zero produce `NaN` invece di un errore di divisione — atteso su dati a bassissima liquidità, non un bug da aggirare.
 
+#### Indicatori sulla geometria della candela (#336)
+
+Un indicatore della configurazione di `build_features` può leggere una colonna di geometria:
+
+```python
+cfg = {"moving_average": {"enabled": True, "params": {"periods": [3], "columns": ["close", "body", "body_abs"]}}}
+kpi = build_features(candles, config=cfg, timestamp_col="open_dt")
+# aggiunge close_sma_03, body_sma_03, body_abs_sma_03 — e body, body_abs
+```
+
+- La geometria citata da un indicatore viene calcolata prima e **resta nella tabella**; il resto della geometria non viene aggiunto. Se la colonna è già fra le candele, si usa quella.
+- `body_abs` è `|body|`. Nella media di `body` una candela verde e una rossa si annullano; la media di `body_abs` misura quanto sono grandi i corpi. Compare solo se la configurazione la cita: `candle_features()` non la aggiunge.
+- ATR, CCI, Williams %R, Stochastic, ADX, Aroon e A/D vengono **saltati** con un avviso sulla geometria: leggono high e low, e mescolare un prezzo con una frazione della barra non ha significato.
+- Dove un indicatore divide per un valore zero (rendimenti, MACD, larghezza di Bollinger, su una barra senza wick) il risultato è `NaN`, non ±inf.
+- La geometria non è disponibile dentro `multi_timeframe` (#337).
+
 #### `pattern_features()` — il livello opt-in dei pattern nominati
 
 ```python

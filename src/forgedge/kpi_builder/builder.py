@@ -36,6 +36,7 @@ import numpy as np
 import pandas as pd
 
 from . import indicators as ta
+from .candle import INDICATOR_GEOMETRY_COLUMNS, candle_geometry
 from .config import DEFAULT_CONFIG, load_kpi_config
 from .multi_timeframe import MultiTimeframeConfig, multi_timeframe_features
 
@@ -76,6 +77,9 @@ _EXTRA_REQUIRED_COLS = {
     "aroon": {"high", "low"},
     "ad": {"high", "low"},
 }
+# Indicators not computed on candle geometry (#336): they combine `on` with
+# high/low, mixing a price with a fraction of the bar (aroon ignores `on`).
+_NO_GEOMETRY = frozenset({"atr", "cci", "willr", "stochastic", "adx", "aroon", "ad"})
 _LAG_SUFFIX = "prev"
 
 ConfigType = Union[Mapping, str, Path, None]
@@ -103,6 +107,15 @@ def build_features(
         Raw OHLCV candles.  Must contain ``timestamp_col`` and the price/volume
         columns referenced by ``config``.  Columns referenced by the config but
         missing here are skipped with a warning (so OHLC-only data is fine).
+        Candle geometry is the exception: when an indicator of ``config``
+        reads ``body``, ``upper_wick``, ``lower_wick``, ``close_pos``,
+        ``range_pct``, ``gap`` or ``body_abs`` (``|body|``) and the column is
+        not among the candles, it is computed first, with the formulas of
+        :func:`~forgedge.kpi_builder.candle.candle_features`, and stays in
+        the output — only the columns cited, not the whole geometry (#336).
+        On those columns ATR, CCI, Williams %R, Stochastic, ADX, Aroon and
+        A/D are skipped with a warning, and an indicator dividing by a zero
+        value gives ``NaN`` instead of ±inf.
     config : dict | str | Path | None
         KPI configuration.  ``dict`` is used as-is; ``str``/``Path`` is loaded as
         YAML (requires PyYAML); ``None`` uses the packaged default
@@ -155,6 +168,16 @@ def build_features(
     df = df.sort_values(output_timestamp_col).reset_index(drop=True)
     order_on = output_timestamp_col
 
+    # ── Candle geometry read by the indicators (#336) ─────────────────────────
+    cited = [
+        c for c in INDICATOR_GEOMETRY_COLUMNS if c not in df.columns and any(
+            c in _params(conf)[1] for name, conf in cfg.items()
+            if name in INDICATORS and name not in _NO_GEOMETRY and _enabled(conf))
+    ]
+    if cited and {"open", "high", "low", "close"}.issubset(df.columns):
+        for col, values in candle_geometry(df, cited, order_on=order_on).items():
+            df[col] = values
+
     # ── Base indicators (dispatch) ────────────────────────────────────────────
     outputs = []
     for name, conf in cfg.items():
@@ -177,10 +200,17 @@ def build_features(
             continue
         periods, columns = _params(conf)
         for col in columns:
+            geometry = col in INDICATOR_GEOMETRY_COLUMNS
+            if geometry and name in _NO_GEOMETRY:
+                logger.warning(
+                    "indicatore '%s': non ha significato sulla geometria della candela ('%s'), salto",
+                    name, col)
+                continue
             if col not in df.columns:
                 logger.warning("indicatore '%s': colonna assente '%s', salto", name, col)
                 continue
-            outputs.append(fn(df, periods, on=col, order_on=order_on))
+            res = fn(df, periods, on=col, order_on=order_on)
+            outputs.append(res.replace([np.inf, -np.inf], np.nan) if geometry else res)
 
     if add_color:
         if {"open", "close"}.issubset(df.columns):
