@@ -112,6 +112,22 @@ soglie umane fisse, mentre la geometria continua di `candle_features()` lascia
 che FORGE derivi le proprie soglie asset-adattive, preferibile per la discovery
 automatica.
 
+#### Indicatori sulla geometria della candela (#336)
+
+Un indicatore della configurazione di `build_features` può leggere una colonna di geometria:
+
+```python
+cfg = {"moving_average": {"enabled": True, "params": {"periods": [3], "columns": ["close", "body", "body_abs"]}}}
+kpi = build_features(candles, config=cfg, timestamp_col="open_dt")
+# aggiunge close_sma_03, body_sma_03, body_abs_sma_03 — e body, body_abs
+```
+
+- La geometria citata da un indicatore viene calcolata prima e **resta nella tabella**; il resto della geometria non viene aggiunto. Se la colonna è già fra le candele, si usa quella.
+- `body_abs` è `|body|`. Nella media di `body` una candela verde e una rossa si annullano; la media di `body_abs` misura quanto sono grandi i corpi. Compare solo se la configurazione la cita: `candle_features()` non la aggiunge.
+- ATR, CCI, Williams %R, Stochastic, ADX, Aroon e A/D vengono **saltati** con un avviso sulla geometria: leggono high e low, e mescolare un prezzo con una frazione della barra non ha significato.
+- Dove un indicatore divide per un valore zero (rendimenti, MACD, larghezza di Bollinger, su una barra senza wick) il risultato è `NaN`, non ±inf.
+- La geometria non è disponibile dentro `multi_timeframe` (#337).
+
 #### Indicatori multi-timeframe (`multi_timeframe=`, #310)
 
 `build_features` può calcolare gli indicatori anche su timeframe **superiori**

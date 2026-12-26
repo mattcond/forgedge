@@ -35,6 +35,10 @@ Out of scope (reported in ``unresolved_columns``, never guessed)
 - Columns no ``kpi_builder`` step produces (non-standard names, M0's
   ``regime`` columns, user-supplied indicators).
 
+An indicator may also read a raw column of the caller's own (``funding``):
+that is reproducible, provided the column is among the candles, so the recipe
+is complete and lists it in ``extra_columns``.
+
 Usage::
 
     from forgedge.deployment import minimal_kpi_recipe, verify_kpi_recipe
@@ -57,6 +61,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from ..kpi_builder.candle import GEOMETRY_COLUMNS, INDICATOR_GEOMETRY_COLUMNS, candle_geometry
 from ..kpi_builder.multi_timeframe import mtf_min_history, split_mtf_suffix
 
 from ..kpi_builder import (
@@ -90,7 +95,10 @@ DEFAULT_BASE_COLS: Tuple[str, ...] = ("open_dt", "open", "high", "low", "close",
 _POSITIONAL_PERIOD_GROUPS: Dict[str, int] = {"macd": 3}
 
 #: Columns produced by ``candle_features()`` (``kpi_builder/candle.py``).
-_CANDLE_FEATURE_COLS = frozenset({"body", "upper_wick", "lower_wick", "close_pos", "range_pct", "gap"})
+_CANDLE_FEATURE_COLS = frozenset(GEOMETRY_COLUMNS)
+#: Opt-in geometry column ``candle_features()`` does not produce (#336).
+_BODY_ABS_COL = "body_abs"
+_OHLC = ("open", "high", "low", "close")
 #: Default column produced by ``pattern_features()``.
 _PATTERN_COL = "candle_pattern"
 #: Column produced by ``build_features(add_color=True)``.
@@ -132,6 +140,14 @@ class KpiRecipe:
         Whether ``pattern_features()`` is needed (``candle_pattern``).
     color : bool
         Whether ``build_features``' built-in ``color`` column is needed.
+    body_abs : bool
+        Whether the event reads ``body_abs`` itself (or a lag of it).  An
+        indicator on it, like one on ``body`` (``body_abs_sma_03``), needs no
+        flag: ``build_features()`` computes the geometry its config cites.
+    extra_columns : list of str
+        Raw columns the indicators read beyond ``base_columns`` and candle
+        geometry (e.g. a ``funding`` series of the caller's own).  The
+        candles given to :meth:`rebuild` must carry them.
     unresolved_columns : list of str
         Columns (or, for a ``CustomEvent``, the raw formula) no
         ``kpi_builder`` step is known to produce. Non-empty means the recipe
@@ -156,6 +172,8 @@ class KpiRecipe:
     candle_features: bool = False
     pattern_features: bool = False
     color: bool = False
+    body_abs: bool = False
+    extra_columns: List[str] = field(default_factory=list)
     unresolved_columns: List[str] = field(default_factory=list)
     base_columns: List[str] = field(default_factory=lambda: list(DEFAULT_BASE_COLS))
     multi_timeframe: Optional[dict] = None
@@ -186,6 +204,8 @@ class KpiRecipe:
             "candle_features": bool(self.candle_features),
             "pattern_features": bool(self.pattern_features),
             "color": bool(self.color),
+            "body_abs": bool(self.body_abs),
+            "extra_columns": list(self.extra_columns),
             "unresolved_columns": list(self.unresolved_columns),
             "base_columns": list(self.base_columns),
             "multi_timeframe": dict(self.multi_timeframe) if self.multi_timeframe else None,
@@ -218,6 +238,8 @@ class KpiRecipe:
             candle_features=bool(data.get("candle_features", False)),
             pattern_features=bool(data.get("pattern_features", False)),
             color=bool(data.get("color", False)),
+            body_abs=bool(data.get("body_abs", False)),
+            extra_columns=list(data.get("extra_columns") or []),
             unresolved_columns=list(data.get("unresolved_columns") or []),
             base_columns=list(data.get("base_columns") or DEFAULT_BASE_COLS),
             multi_timeframe=(dict(data["multi_timeframe"]) if data.get("multi_timeframe") else None),
@@ -235,7 +257,8 @@ class KpiRecipe:
         Only ``timestamp_col``, the recipe's ``base_columns`` and any raw
         column its indicators read are kept from ``candles`` — so passing a
         full KPI Table (e.g. ``ForgeResult.event_frame``) is safe: its
-        pre-computed columns are discarded and recomputed, never reused.
+        pre-computed columns, candle geometry included, are discarded and
+        recomputed, never reused.
 
         Parameters
         ----------
@@ -256,6 +279,9 @@ class KpiRecipe:
         ValueError
             If the recipe has ``unresolved_columns`` — the result would
             silently lack columns the event needs.
+        KeyError
+            If ``candles`` lack a raw column an indicator reads (see
+            ``extra_columns``) or the OHLC candle geometry needs.
         """
         if self.unresolved_columns:
             raise ValueError(
@@ -268,6 +294,20 @@ class KpiRecipe:
             for conf in self.build_features_config.values()
             for col in conf["params"]["columns"]
         }
+        # Geometry is recomputed from OHLC unless declared as a raw column.
+        geometry = {
+            c for c in indicator_cols
+            if c in INDICATOR_GEOMETRY_COLUMNS and c not in self.base_columns
+        }
+        indicator_cols -= geometry
+        required = set(indicator_cols)
+        if geometry or self.body_abs:
+            required.update(_OHLC)
+        missing = sorted(required - set(frame.columns))
+        if missing:
+            raise KeyError(
+                f"KpiRecipe.rebuild: the candles lack column(s) {missing} read by the recipe"
+            )
         mtf = None
         if self.multi_timeframe:
             mtf = MultiTimeframeConfig.from_dict(self.multi_timeframe)
@@ -280,7 +320,7 @@ class KpiRecipe:
             indicator_cols |= {"open", "high", "low", "close", "volume"}
         keep = [timestamp_col] + [
             c for c in frame.columns
-            if c != timestamp_col and (c in self.base_columns or c in indicator_cols)
+            if c != timestamp_col and (c in self.base_columns or c in indicator_cols or c in required)
         ]
         reduced = build_features(
             frame[keep],
@@ -290,6 +330,9 @@ class KpiRecipe:
             add_color=self.color,
             multi_timeframe=mtf,
         )
+        if self.body_abs and _BODY_ABS_COL not in reduced.columns:
+            reduced[_BODY_ABS_COL] = candle_geometry(
+                reduced, [_BODY_ABS_COL], order_on=timestamp_col)[_BODY_ABS_COL]
         if self.candle_features:
             reduced = candle_features(reduced, order_on=timestamp_col)
         if self.pattern_features:
@@ -488,7 +531,7 @@ def minimal_kpi_recipe(
     looks up which ``kpi_builder`` step produces it: an entry of
     ``kpi_config`` (looked up in an index built once per config by probing
     ``build_features()`` itself), ``candle_features()``,
-    ``pattern_features()``, the built-in ``color``, or a ``lag_features()``
+    ``pattern_features()``, the built-in ``color``, ``body_abs``, or a ``lag_features()``
     lag (``{col}_prev_{NN}``) of any of those — recursively.
 
     Parameters
@@ -521,7 +564,7 @@ def minimal_kpi_recipe(
 
     groups: Dict[str, Dict[str, list]] = {}       # indicator -> {"columns": [...], "groups": [...]}
     lags: Dict[str, set] = {}                     # column -> lag periods
-    flags = {"candle": False, "pattern": False, "color": False}
+    flags = {"candle": False, "pattern": False, "color": False, "body_abs": False}
     unresolved: List[str] = list(formulas)
     seen: set = set()
     mtf = multi_timeframe
@@ -565,6 +608,9 @@ def minimal_kpi_recipe(
             return True
         if col in _CANDLE_FEATURE_COLS:
             flags["candle"] = True
+            return True
+        if col == _BODY_ABS_COL:
+            flags["body_abs"] = True
             return True
         if col == _PATTERN_COL:
             flags["pattern"] = True
@@ -612,6 +658,11 @@ def minimal_kpi_recipe(
         candle_features=flags["candle"],
         pattern_features=flags["pattern"],
         color=flags["color"],
+        body_abs=flags["body_abs"],
+        extra_columns=sorted({
+            col for slot in groups.values() for col in slot["columns"]
+            if col not in base and col not in INDICATOR_GEOMETRY_COLUMNS
+        }),
         unresolved_columns=list(dict.fromkeys(unresolved)),
         base_columns=list(base_cols),
         multi_timeframe=mtf_dict,

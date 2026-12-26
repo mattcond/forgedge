@@ -107,6 +107,22 @@ grounds, not technical ones**: named patterns encode fixed human thresholds,
 whereas `candle_features()`'s continuous geometry lets FORGE derive its own
 asset-adaptive thresholds, which is preferred for automatic discovery.
 
+#### Indicators on candle geometry (#336)
+
+An indicator of the `build_features` config can read a geometry column:
+
+```python
+cfg = {"moving_average": {"enabled": True, "params": {"periods": [3], "columns": ["close", "body", "body_abs"]}}}
+kpi = build_features(candles, config=cfg, timestamp_col="open_dt")
+# adds close_sma_03, body_sma_03, body_abs_sma_03 — and body, body_abs
+```
+
+- The geometry an indicator cites is computed first and **stays in the table**; the rest of it is not added. If the column is already among the candles, that one is used.
+- `body_abs` is `|body|`. A green and a red candle cancel out in an average of `body`; an average of `body_abs` measures how large bodies are. It appears only if the config cites it — `candle_features()` does not add it.
+- ATR, CCI, Williams %R, Stochastic, ADX, Aroon and A/D are **skipped** with a warning on geometry: they read high/low, and mixing a price with a fraction of the bar means nothing.
+- Where an indicator divides by a zero value (returns, MACD, Bollinger width, on a bar with no wick) the result is `NaN`, not ±inf.
+- Geometry is not available inside `multi_timeframe` (#337).
+
 #### Multi-timeframe indicators (`multi_timeframe=`, #310)
 
 `build_features` can also compute indicators on timeframes **above** the

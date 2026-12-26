@@ -1196,7 +1196,10 @@ standalone features.
 `range_pct`, `gap` (scale-free geometry in `[-1,1]`/`[0,1]`) — preferred over
 `pattern_features` for automatic discovery since FORGE derives its own
 asset-adaptive thresholds on continuous geometry instead of fixed pattern
-definitions.
+definitions. `build_features` indicators may cite these columns, plus the
+opt-in `body_abs` (`|body|`): `columns: [close, body]` yields `body_sma_03`
+and keeps `body` (only the cited ones, #336). ATR/CCI/WILLR/Stochastic/ADX/
+Aroon/AD are skipped on geometry with a warning; divisions by zero give NaN.
 
 `pattern_features` — opt-in, adds one categorical `candle_pattern` column
 (ten named formations, e.g. `"HAMMER"`, `"DOJI"`); flows through
@@ -1325,7 +1328,9 @@ KpiRecipe.from_json(recipe.to_json())                          # == recipe
 ```
 
 `KpiRecipe` fields: `build_features_config`, `lag_features` (ordered),
-`candle_features`, `pattern_features`, `color`, `unresolved_columns`,
+`candle_features`, `pattern_features`, `color`, `body_abs`, `extra_columns`
+(raw columns needed beyond OHLCV; `rebuild` raises `KeyError` without them),
+`unresolved_columns`,
 `base_columns`; `.is_complete`. `KpiRecipeVerification`: `matches`,
 `n_compared_bars`, `n_mismatched_bars`, `first_mismatch_at`,
 `last_mismatch_at`, `error`. `export_rules(..., include_kpi_recipe=True,

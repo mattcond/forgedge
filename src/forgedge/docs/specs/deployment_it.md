@@ -292,6 +292,12 @@ per i componenti arity-1) a partire dalle sole candele OHLC(V).
   (`close_prev_2`). `rebuild()` rifiuta una ricetta incompleta
   (`ValueError`); `verify_kpi_recipe()` la riporta (`matches=False`,
   `error=...`).
+- **Colonne grezze proprie → `extra_columns` (#336).** Un indicatore su, per
+  esempio, `funding` lascia la ricetta completa, ma `rebuild()` solleva
+  `KeyError` se la colonna manca dalle candele.
+- **La geometria della candela è sempre ricalcolata da OHLC (#336)**, anche per
+  gli indicatori su `body`, `body_abs`, … e anche se il frame passato la
+  contiene già.
 
 **Warm-up.** `verify_kpi_recipe()` confronta le attivazioni dell'evento barra
 per barra (per timestamp, NaN letto come inattivo) sulla tabella di
