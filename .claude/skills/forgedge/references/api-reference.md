@@ -693,7 +693,11 @@ str = UNSET` (→ `"regime_stable"`), `use_stable_regime_only: bool = False`,
 `min_regime_obs: int = 10`, `bars_per_day: float | None = UNSET`,
 `fixed_target: TargetConfig | None = None` (fixed-target /
 `TargetOptimizer` mode), `target_mode: "abs"|"proj" = "proj"`,
-`trend_sma_mult: float = 2.0`.
+`trend_sma_mult: float = 2.0`,
+`min_grade_activations: int = 200` (#340: below it an A/B grade is *reported*
+as not distinguishable from chance — contract diagnostic,
+`ForgeResult.grade_support.weak`, `config_report`'s `grade_activations_low`;
+no grade changes; on 1D it fires almost always).
 
 `PromotionThresholds` — `ic_min_abs: float = 0.02`, `ic_max_p: float =
 UNSET` (per-hypothesis alpha, → `0.05`), `min_lift: float = 0.08`,

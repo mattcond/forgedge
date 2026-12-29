@@ -314,6 +314,7 @@ Configurazione principale del Modulo 2. Controlla la grid degli orizzonti, la de
 | `score_weights` | tuple[float,...] | `(0.20, 0.25, 0.15, 0.25, 0.15)` | Pesi del composite score (IC, lift, Cohen's d, z, regime breadth). Accetta anche la 4-tupla legacy (IC, lift, Cohen's d, breadth). |
 | `statistically_weak_penalty` | float | `0.6` | Moltiplicatore del composite score quando il target è `statistically_weak`. `1.0` disabilita. |
 | `oos_bonus` | float | `0.05` | Bonus additivo al composite score quando la conferma OOS passa. `0.0` disabilita. |
+| `min_grade_activations` | int | `200` | Attivazioni in-sample sotto cui un grado A/B viene segnalato come non distinguibile dal caso (#340): nota diagnostica sul contratto, `ForgeResult.grade_support`, finding `grade_activations_low` di `config_report`. Non cambia i gradi. `0` lo disattiva. |
 | `discovery_date` | str \| None | `None` | Data di scoperta (ISO, es. `"2026-01-15"`). Se None, usa la data corrente. |
 | `fixed_target` | TargetConfig \| None | `None` | Se impostato, **salta la derivazione del target** e misura ogni candidato sul `(horizon, min_return, side)` dell'utente. L'orizzonte è aggiunto alla grid dei forward return se assente. |
 | `fixed_target_diagnostic` | bool | `True` | Solo in fixed-target: esegue comunque la derivazione in read-only per popolare i diagnostici per-orizzonte e i campi di convergenza `data_derived_*`. `False` = bypass puro. |

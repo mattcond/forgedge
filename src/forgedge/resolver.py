@@ -1342,6 +1342,43 @@ def _check_m1_fold(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str
             f"potrà concludere nulla. {fix}.")
 
 
+#: Typical (median) in-sample activations of a graded event over the number
+#: ``min_tpm`` alone would give: 2.7-2.8 with the ``balanced`` preset on 49
+#: series at 1D, 4H and 1H (#340).
+_ACTIVATIONS_OVER_FLOOR = 2.8
+
+
+def _check_grade_activations(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
+    """#340 — too few activations for an A/B grade to mean anything.
+
+    Below ``AlphaConfig.min_grade_activations`` in-sample activations, lift and
+    Cohen's d are large by chance alone and A/B come out as often on random
+    prices as on real ones.  The estimate is for a typical event, not for the
+    rarest the gate admits, so a run it flags has most grades in that range.
+    """
+    got = _need(values,
+                "event_discovery.gate_params.min_tpm",
+                "alpha.train_ratio",
+                "alpha.min_grade_activations")
+    if got is None or not ctx.span_months:
+        return None
+    rate, train_ratio, need = float(got[0]), float(got[1]), int(got[2])
+    if rate <= 0 or need <= 0:
+        return None
+    months = ctx.span_months * train_ratio
+    typical = _ACTIVATIONS_OVER_FLOOR * rate * months
+    if typical >= need:
+        return None
+    return (f"un evento tipico avrà circa {typical:.0f} attivazioni nella parte di storia "
+            f"usata per i gradi ({months:.0f} mesi = {ctx.span_months:.0f} x "
+            f"train_ratio={train_ratio:g}, min_tpm={rate:g}), sotto le "
+            f"min_grade_activations={need}: con così pochi casi i gradi A/B compaiono "
+            f"con la stessa frequenza su prezzi casuali. Servono circa "
+            f"{need / (_ACTIVATIONS_OVER_FLOOR * rate * train_ratio):.0f} mesi di storia, "
+            f"oppure un timeframe più basso. I risultati non cambiano: è un limite da "
+            f"tenere presente leggendo gradi e regole PARTIAL-EDGE.")
+
+
 def _check_m1_is_window(values: Dict[str, Any], ctx: PipelineContext) -> Optional[str]:
     """M1's own in-sample discovery window versus ``min_episodes`` (#206).
 
@@ -1802,6 +1839,11 @@ def _statistical_constraints() -> List[Constraint]:
                          "event_discovery.gate_params.min_episodes",
                          "event_discovery.gate_params.event_counting"),
                    check=_check_m1_is_window),
+        Constraint(code="grade_activations_low", level="WARN", stage=STATISTICAL,
+                   free=("event_discovery.gate_params.min_tpm",
+                         "alpha.train_ratio",
+                         "alpha.min_grade_activations"),
+                   check=_check_grade_activations),
         Constraint(code="only_validated_events_inert", level="WARN", stage=STATISTICAL,
                    free=("event_discovery.train_ratio",
                          "event_discovery.walk_forward"),

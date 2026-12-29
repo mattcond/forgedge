@@ -63,6 +63,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 import pandas as pd
 
 from .alpha_discovery.discovery import AlphaDiscovery
+from .alpha_discovery.grade_support import GradeSupport, assess_grade_support, search_p_value
 from .alpha_discovery.models import AlphaConfig, AlphaContract
 from .alpha_discovery.rotation_cache import RotationNullCache, SearchNullAccumulator
 from .calibration import FastRotationNull, RotationCalibrator, search_null_report
@@ -131,6 +132,14 @@ class _Reporter:
         if self.enabled:
             elapsed = time.perf_counter() - self._t0
             print(f"[{self._prefix} +{elapsed:6.1f}s] {msg}", file=sys.stderr, flush=True)
+
+    def warn(self, msg: str) -> None:
+        """Announce something the user should not miss: on ``stderr`` when
+        ``enabled``, otherwise as a ``WARNING`` on the package logger."""
+        if self.enabled:
+            self.stage(msg)
+        else:
+            logger.warning("[%s] %s", self._prefix, msg)
 
     def track(
         self, iterable: Iterable, desc: str, total: Optional[int] = None
@@ -276,6 +285,12 @@ class ForgeResult:
         ``pass2_seconds``) — free instrumentation for judging the real cost
         of running Alpha Discovery twice, ahead of a full cost-measurement
         follow-up. ``None`` in single-pass mode.
+    grade_support : GradeSupport or None
+        Whether the A/B grades of the single events can be told from chance
+        (issue #340): how many rest on too few activations, how often a
+        shifted search does as well, how many conditions stay significant
+        across all candidates.  ``grade_support.weak`` is the short answer.  A
+        report only: nothing downstream reads it.
     """
 
     enriched: pd.DataFrame
@@ -298,6 +313,7 @@ class ForgeResult:
     grading_candidates: Optional[List[EventCandidate]] = None
     grading_contracts: Optional[List[AlphaContract]] = None
     composition_timing: Optional[Dict[str, float]] = None
+    grade_support: Optional[GradeSupport] = None
 
     # ------------------------------------------------------------------
     # Convenience accessors
@@ -904,6 +920,7 @@ def forge(
     # an explicit RotationCalibrator supersedes it.
     fuse_null = _FUSE_FAST_NULL and fast_null and rotation_calibration is None
     search_acc: Optional[SearchNullAccumulator] = None
+    acc_pass1: Optional[SearchNullAccumulator] = None
     if not two_pass_composition:
         report.stage(f"M2 Alpha Discovery — evaluating {len(alpha_candidates)} candidate(s)…")
         search_acc = SearchNullAccumulator() if fuse_null else None
@@ -1019,6 +1036,17 @@ def forge(
     )
     report.stage(ledger.describe())
 
+    # ── Can the data support the grades? (#340) ───────────────────────────
+    # Single events only: composed pairs are chosen by grade.
+    singles_acc = acc_pass1 if two_pass_composition else search_acc
+    grade_support = assess_grade_support(
+        grading_contracts if grading_contracts is not None else contracts,
+        cfg.min_grade_activations,
+        search_p=search_p_value(singles_acc.best if singles_acc is not None else None),
+        alpha=context.alpha,
+    )
+    (report.warn if grade_support.weak else report.stage)(grade_support.describe())
+
     # ── Search-level rotation null ─────────────────────────────────────────
     # The full calibrator (explicit K draws) supersedes the fast exact null.
     cal_report: Optional[CalibrationReport] = None
@@ -1117,6 +1145,7 @@ def forge(
         grading_candidates=grading_candidates,
         grading_contracts=grading_contracts,
         composition_timing=composition_timing,
+        grade_support=grade_support,
     )
     if run_rule_discovery:
         report.stage(f"M3 Rule Discovery — {len(result.edges())} tradeable rule(s)")

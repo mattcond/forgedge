@@ -547,7 +547,8 @@ context   = PipelineContext(timeframe='1D', timeframe_declared=True, timestamp_c
                              net_gain_retention=0.5, only_validated_events=False,
                              n_bars=882, span_months=29.37, inferred_bar_hours=24.0)
 resolution.describe() = 'resolution: 30 field(s) derived, 0 left at their documented default'
-coherence.one_line()  = due finding WARN — m1_is_window_too_short (lo span IS è corto di
+coherence.one_line()  = tre finding WARN — grade_activations_low (troppo poche attivazioni
+                         perché i gradi A/B dicano qualcosa, §21), m1_is_window_too_short (lo span IS è corto di
                          ciò che gate_params.min_episodes=10 richiede a min_tpm=0.5 con un
                          margine di Poisson al 95 %) e m3_stricter_than_m1 (il min_tpm di M3
                          legge più severo di quello di M1 una volta convertito nella stessa
@@ -1677,6 +1678,7 @@ Parametri di composizione propri di `forge()` (non campi di `DiscoveryConfig` �
 | `fee_per_side` | `0.002` | registrata per Rule Discovery **e addebitata da lui** — non applicata qui (M2 non nettizza le fee), ma è lo stesso valore, non più una copia indipendente |
 | `target_mode` | `"proj"` | scoring eccesso-sopra-trend di default per eventi long, §15 |
 | `trend_sma_mult` | `2.0` | moltiplicatore della finestra SMA di trend per `target_mode="proj"` |
+| `min_grade_activations` | `200` | attivazioni in-sample sotto cui un grado A/B viene segnalato come non distinguibile dal caso (#340, §21); non cambia i gradi, `0` lo disattiva |
 | `use_stable_regime_only` | `False` | opt-in, restringe l'analisi di regime alle barre `regime_stable=True` |
 
 `PromotionThresholds`: `ic_min_abs=0.02`, `ic_max_p=0.05`, `min_lift=0.08`, `min_cohens_d=0.15`, `use_fdr=True`, `fdr_q=0.10`, `oos_max_p=0.10`, `min_direction_t=0.5`, `require_significant_direction=True`, `auc_max_p=0.10`, `rho_momentum_threshold=0.5` (questi ultimi due, §15, contano solo quando `require_significant_direction=True`). **Solo `direction=="undetermined"` blocca la promozione** — ogni altra soglia qui informa il voto A-D.
@@ -2456,6 +2458,22 @@ Ogni voce: sintomo → causa probabile → come verificarla → correzione → c
 
 - **Causa:** quasi certamente il gate rotation null di default (`rotation_p > SelectionCriteria.max_rotation_p`, default 0.05), non un bug. Verifica: controlla `rejection_reasons` per `"search-level rotation null not cleared"`. Questo è atteso, comune, e — secondo l'audit della libreria stessa — il comportamento *inteso* su dataset dove la superficie di ricerca è ampia rispetto alla dimensione del campione (§14, e gli esempi reali ADA/AMZN in §7/§13, dove è successo su entrambi).
 - **Correzione, se hai confermato che vuoi davvero vedere oltre il gate per scopi ispettivi:** `forge(..., fast_null=False)` o alza `SelectionCriteria.max_rotation_p` — ma leggi la voce costo/rischio di §15 per entrambi prima di farlo per qualunque scopo diverso dal debug.
+
+### "`grade support: … not distinguishable from chance`, oppure `config_report` segnala `grade_activations_low`"
+
+- **Significato:** i dati sono troppo pochi perché i gradi A/B dicano qualcosa (#340). Il grado confronta lift, d di Cohen e IC con soglie fisse; con poche attivazioni quegli effetti sono grandi anche per puro caso. Misure su 49 serie reali e 167 run con la direzione di ogni candela estratta a sorte (preset `balanced`, pochi indicatori):
+
+  | Attivazioni in-sample | A/B, dati reali | A/B, direzione a sorte |
+  |---|---:|---:|
+  | fino a 60 | 8,7% | 8,7% |
+  | 100–200 | 5,9% | 5,2% |
+  | 200–400 | 3,4% | 1,2% |
+  | oltre 1.600 | 2,4% | 0,05% |
+
+- **Dove compare:** prima del run in `config_report` (una stima); durante il run come riga di avviso; dopo il run in `result.grade_support` (`weak`, `n_ab_low`, `search_p`, `n_significant`) e come nota diagnostica su ogni contratto A/B con meno di `min_grade_activations` attivazioni.
+- **Quando scatta:** `search_p` sopra l'`alpha` di sessione (spostare gli eventi nel tempo dà risultati altrettanto buoni), oppure almeno metà degli A/B sotto `min_grade_activations`. Nelle misure qui sopra è scattato su tutti i run 1D e su 2 delle 8 serie 1H con gradi A/B.
+- **Cosa fare:** usare più storia o un timeframe più basso (1H, 4H). Altrimenti trattare le regole `PARTIAL-EDGE` come ipotesi da verificare su dati mai visti: sul 1D la pipeline ha prodotto in media 182 regole per serie sui prezzi reali e 109 su quelli casuali. Sui prezzi casuali non è uscito nessun `EDGE` pieno.
+- **Cosa non fa:** non cambia gradi, promozioni, regole o verdetti. `AlphaConfig(min_grade_activations=0)` spegne la parte sulle attivazioni.
 
 ### "L'output di `RuleRegistry` ha colonne `classification`/`is_generic` vuote"
 

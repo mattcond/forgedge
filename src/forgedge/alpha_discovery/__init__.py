@@ -5,6 +5,7 @@ out-of-sample, measures predictive power and formalises the survivors into
 Alpha Contracts.
 """
 from .discovery import AlphaDiscovery
+from .grade_support import GradeSupport, assess_grade_support
 from .market_structure import analyse_market_structure
 from .models import (
     AlphaConfig,
@@ -36,6 +37,8 @@ __all__ = [
     "RegimeAnalysis",
     "MarketStructure",
     "AlphaScore",
+    "GradeSupport",
+    "assess_grade_support",
     "forward_returns",
     "binary_target",
     "analyse_market_structure",

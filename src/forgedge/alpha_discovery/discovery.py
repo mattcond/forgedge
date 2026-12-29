@@ -61,6 +61,7 @@ import pandas as pd
 from ..event_discovery.discovery import _infer_timestamp_unit
 from ..event_discovery.models import EventCandidate, build_feature_series
 from . import stats
+from .grade_support import search_p_value
 from .market_structure import analyse_market_structure
 from .rotation_cache import RotationNullCache, SearchNullAccumulator, search_score
 from ..parallel import effective_workers, ordered_map, resolve_n_jobs
@@ -708,8 +709,16 @@ class AlphaDiscovery:
             delta = mu_cond - mu_base          # Δ_h — excess log-return (signed)
 
         # Circular-rotation null: z_h = Δ_h / σ_null,h and the two-sided p-value.
+        p_search = float("nan")
+
+        def _sink(shift_scores: np.ndarray) -> None:
+            nonlocal p_search
+            p_search = search_p_value(shift_scores)
+            if search_sink is not None:
+                search_sink(shift_scores)
+
         z, p_rot, null = AlphaDiscovery._rotation_null(
-            active_is, valid_is, L0, mu_base, delta, search_sink=search_sink,
+            active_is, valid_is, L0, mu_base, delta, search_sink=_sink,
         )
         usable = (cnt_a >= 2) & np.isfinite(delta) & np.isfinite(z)
         z = np.where(usable, z, np.nan)
@@ -797,6 +806,7 @@ class AlphaDiscovery:
                 nature=nature,
                 p_auc=float(p_auc),
                 rho=float(rho),
+                p_search=p_search,
             )
 
         # ── promotion_route + route-specific h*/direction/boundary ─────────
@@ -865,6 +875,7 @@ class AlphaDiscovery:
             promotion_route=promotion_route,
             p_auc=float(p_auc),
             rho=float(rho),
+            p_search=p_search,
         )
 
     @staticmethod
@@ -1738,6 +1749,11 @@ class AlphaDiscovery:
         if np.isfinite(ev.cohens_d) and ev.cohens_d < th.min_cohens_d:
             diagnostics.append(
                 f"cohens_d {ev.cohens_d:.4f} < {th.min_cohens_d}"
+            )
+        if score.grade in ("A", "B") and ev.n_activations < cfg.min_grade_activations:
+            diagnostics.append(
+                f"grade {score.grade} not distinguishable from chance "
+                f"(n_activations={ev.n_activations} < {cfg.min_grade_activations})"
             )
         if ev.n_activations < _MIN_STATS_CASES:
             diagnostics.append(

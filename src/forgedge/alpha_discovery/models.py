@@ -150,6 +150,12 @@ class DerivedTarget:
         trapezoidal-weighted AUC of the per-bar excess rate against the
         rotation null, integrated over the whole grid. ``nan`` when fewer
         than two horizons have a finite ``Δ_h``.
+    p_search : float
+        How often a circular rotation of the event scores a best ``|z_h|``
+        over the whole grid at least as high as the real one: one p-value per
+        candidate, paying for the choice of horizon (issue #340).  Read by
+        :func:`~forgedge.alpha_discovery.grade_support.assess_grade_support`;
+        no grade or promotion depends on it.
     rho : float
         Idea B stage (b)'s Spearman correlation between horizon and the
         (direction-oriented) per-bar rate — the quantity ``nature`` is
@@ -175,6 +181,7 @@ class DerivedTarget:
     promotion_route: Optional[str] = None
     p_auc: float = float("nan")
     rho: float = float("nan")
+    p_search: float = float("nan")
 
 
 @dataclass
@@ -609,6 +616,12 @@ class AlphaConfig:
         Additive bonus applied to the composite when the out-of-sample
         confirmation passes (``OOSValidation.passed``), to separate confirmed
         edges from unconfirmed ones.  Default ``0.05``; ``0.0`` disables it.
+    min_grade_activations : int
+        In-sample activations below which an A or B grade is reported as not
+        distinguishable from chance (issue #340): a non-blocking diagnostic on
+        the contract, ``ForgeResult.grade_support`` for the run and
+        ``config_report``'s ``grade_activations_low`` before it.  Changes no
+        grade.  Default ``200``; ``0`` disables it.
     discovery_date : str or None
         ISO date stamped onto every contract.  ``None`` → today's date.
     fixed_target : TargetConfig or None
@@ -659,6 +672,7 @@ class AlphaConfig:
     score_weights: Tuple[float, ...] = (0.20, 0.25, 0.15, 0.25, 0.15)
     statistically_weak_penalty: float = 0.6
     oos_bonus: float = 0.05
+    min_grade_activations: int = 200
     discovery_date: Optional[str] = None
     fixed_target: Optional[TargetConfig] = None
     fixed_target_diagnostic: bool = True
@@ -677,6 +691,9 @@ class AlphaConfig:
             raise ValueError(f"train_ratio must be in (0, 1], got {self.train_ratio}.")
         if not (0.0 < self.mfe_quantile <= 1.0):
             raise ValueError(f"mfe_quantile must be in (0, 1], got {self.mfe_quantile}.")
+        if self.min_grade_activations < 0:
+            raise ValueError(
+                f"min_grade_activations must be >= 0, got {self.min_grade_activations}.")
         if self.mfe_floor < 0:
             raise ValueError(f"mfe_floor must be >= 0, got {self.mfe_floor}.")
         self.target_mode = str(self.target_mode).lower().strip()
